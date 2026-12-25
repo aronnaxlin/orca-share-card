@@ -8,6 +8,11 @@ import {
   LIGHT_BACKDROPS,
   MIN_SIGN_OFF_MAT,
   MOCK_CARD,
+  ORCA_LOGO_OFFSET_X,
+  ORCA_LOGO_OFFSET_Y,
+  ORCA_LOGO_PATH,
+  ORCA_LOGO_VIEWBOX_H,
+  ORCA_LOGO_VIEWBOX_W,
   SIGN_OFF_LABEL,
   buildCardData,
   formatAgentName,
@@ -158,26 +163,22 @@ function activeCardData() {
   })
 }
 
-function createMarkEl({ small = false, onDark = false } = {}) {
+function createMarkEl({ small = false, tone = 'card' } = {}) {
   const wrap = document.createElement('span')
-  wrap.className = 'sc-mark' + (small ? ' small' : '') + (onDark ? ' on-dark' : '')
+  wrap.className = 'sc-mark' + (small ? ' small' : '') + (tone !== 'card' ? ` ${tone}` : '')
   wrap.setAttribute('aria-hidden', 'true')
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
-  svg.setAttribute('viewBox', '0 0 24 24')
-  svg.setAttribute('width', small ? '10' : '15')
-  svg.setAttribute('height', small ? '10' : '15')
+  svg.setAttribute('viewBox', `0 0 ${ORCA_LOGO_VIEWBOX_W} ${ORCA_LOGO_VIEWBOX_H}`)
+  svg.setAttribute('width', small ? '17' : '26')
+  svg.setAttribute('height', small ? '11' : '16.5')
   svg.setAttribute('fill', 'none')
+  const g = document.createElementNS('http://www.w3.org/2000/svg', 'g')
+  g.setAttribute('transform', `translate(${ORCA_LOGO_OFFSET_X},${ORCA_LOGO_OFFSET_Y})`)
   const path = document.createElementNS('http://www.w3.org/2000/svg', 'path')
-  path.setAttribute('d', 'M5 16C8 7 15 6 19 14')
-  path.setAttribute('stroke', onDark ? '#ffffff' : 'var(--sc-mark-fg)')
-  path.setAttribute('stroke-width', '2.4')
-  path.setAttribute('stroke-linecap', 'round')
-  const dot = document.createElementNS('http://www.w3.org/2000/svg', 'circle')
-  dot.setAttribute('cx', '16')
-  dot.setAttribute('cy', '16')
-  dot.setAttribute('r', '2.6')
-  dot.setAttribute('fill', 'var(--sc-mark-accent)')
-  svg.append(path, dot)
+  path.setAttribute('d', ORCA_LOGO_PATH)
+  path.setAttribute('fill', 'currentColor')
+  g.appendChild(path)
+  svg.appendChild(g)
   wrap.appendChild(svg)
   return wrap
 }
@@ -402,7 +403,7 @@ function buildCardDom(cardData) {
     const sign = document.createElement('div')
     sign.className = 'sc-signoff'
     sign.style.marginTop = `${layout.signatureGapPx}px`
-    sign.appendChild(createMarkEl({ small: true, onDark: !isLightGround }))
+    sign.appendChild(createMarkEl({ small: true, tone: isLightGround ? 'light-ink' : 'dark-ink' }))
     const label = document.createElement('span')
     label.className = `sc-signoff-text ${isLightGround ? 'light-ink' : 'dark-ink'}`
     label.textContent = SIGN_OFF_LABEL

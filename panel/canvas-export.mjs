@@ -10,6 +10,11 @@ import {
   LIGHT_BACKDROPS,
   MIN_SIGN_OFF_MAT,
   MOCK_CARD,
+  ORCA_LOGO_OFFSET_X,
+  ORCA_LOGO_OFFSET_Y,
+  ORCA_LOGO_PATH,
+  ORCA_LOGO_VIEWBOX_H,
+  ORCA_LOGO_VIEWBOX_W,
   SIGN_OFF_LABEL,
   normalizeState
 } from './card-design.mjs'
@@ -30,25 +35,20 @@ function roundRectPath(ctx, x, y, w, h, r) {
   ctx.closePath()
 }
 
-function drawOrcaMark(ctx, x, y, size, palette, inverted = false) {
-  const r = size * 0.28
-  roundRectPath(ctx, x, y, size, size, r)
-  ctx.fillStyle = inverted ? 'rgba(255,255,255,0.18)' : palette.markBg
-  ctx.fill()
+let cachedOrcaPath2D = null
+function getOrcaPath2D() {
+  if (!cachedOrcaPath2D) cachedOrcaPath2D = new Path2D(ORCA_LOGO_PATH)
+  return cachedOrcaPath2D
+}
 
-  ctx.strokeStyle = inverted ? '#ffffff' : palette.markFg
-  ctx.lineWidth = Math.max(1.2, size * 0.1)
-  ctx.lineCap = 'round'
-  ctx.lineJoin = 'round'
-  ctx.beginPath()
-  ctx.moveTo(x + size * 0.28, y + size * 0.62)
-  ctx.quadraticCurveTo(x + size * 0.5, y + size * 0.24, x + size * 0.72, y + size * 0.56)
-  ctx.stroke()
-
-  ctx.fillStyle = palette.markAccent
-  ctx.beginPath()
-  ctx.arc(x + size * 0.62, y + size * 0.64, Math.max(1.5, size * 0.11), 0, Math.PI * 2)
-  ctx.fill()
+function drawOrcaMark(ctx, x, y, width, height, fillStyle) {
+  ctx.save()
+  ctx.translate(x, y)
+  ctx.scale(width / ORCA_LOGO_VIEWBOX_W, height / ORCA_LOGO_VIEWBOX_H)
+  ctx.translate(ORCA_LOGO_OFFSET_X, ORCA_LOGO_OFFSET_Y)
+  ctx.fillStyle = fillStyle
+  ctx.fill(getOrcaPath2D())
+  ctx.restore()
 }
 
 function drawLinearGradient(ctx, w, h, angleDeg, stops) {
@@ -733,9 +733,10 @@ export function renderShareCardToCanvas(rawState, card = MOCK_CARD, scale = 2) {
   ctx.lineTo(cardX + cardW, capY + 0.5)
   ctx.stroke()
 
-  const markSize = 24
+  const markW = 26
+  const markH = 16.5
   const capCenterY = capY + plan.captionBandH / 2
-  drawOrcaMark(ctx, left, capCenterY - markSize / 2, markSize, palette, false)
+  drawOrcaMark(ctx, left, capCenterY - markH / 2, markW, markH, palette.fg)
 
   const rightX = cardX + cardW - plan.layout.gutterPx
   const rightMaxW = Math.floor(plan.contentW * 0.48)
@@ -755,8 +756,8 @@ export function renderShareCardToCanvas(rawState, card = MOCK_CARD, scale = 2) {
     rightColW = Math.max(rightColW, ctx.measureText(dateText).width)
   }
 
-  const nameX = left + markSize + 10
-  const nameMaxW = Math.max(60, plan.contentW - markSize - 10 - (rightColW > 0 ? rightColW + 10 : 0))
+  const nameX = left + markW + 10
+  const nameMaxW = Math.max(60, plan.contentW - markW - 10 - (rightColW > 0 ? rightColW + 10 : 0))
   const nameFont = `600 12.5px ${SANS_STACK}`
   const safeName = truncateSingleLine(ctx, card.meta.name, nameMaxW, nameFont)
 
@@ -797,13 +798,15 @@ export function renderShareCardToCanvas(rawState, card = MOCK_CARD, scale = 2) {
     const signY = cardY + cardH + plan.layout.signatureGapPx
     ctx.font = `500 12px ${SANS_STACK}`
     const textW = ctx.measureText(SIGN_OFF_LABEL).width
-    const smSize = 15
-    const gap = 7
-    const startX = (plan.totalW - (smSize + gap + textW)) / 2
-    drawOrcaMark(ctx, startX, signY + 1, smSize, palette, !isLightGround)
+    const smW = 17
+    const smH = 11
+    const gap = 6
+    const startX = (plan.totalW - (smW + gap + textW)) / 2
+    const signInk = isLightGround ? 'rgba(32, 66, 76, 0.78)' : 'rgba(255, 255, 255, 0.85)'
+    drawOrcaMark(ctx, startX, signY + 2.5, smW, smH, signInk)
     ctx.textBaseline = 'top'
-    ctx.fillStyle = isLightGround ? 'rgba(32, 66, 76, 0.78)' : 'rgba(255, 255, 255, 0.85)'
-    ctx.fillText(SIGN_OFF_LABEL, startX + smSize + gap, signY + 1.5)
+    ctx.fillStyle = signInk
+    ctx.fillText(SIGN_OFF_LABEL, startX + smW + gap, signY + 1.5)
   }
 
   return {
