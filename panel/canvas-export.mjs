@@ -7,15 +7,12 @@ import {
   BODY_FONT_SIZE,
   CARD_PALETTES,
   LAYOUT,
-  LIGHT_BACKDROPS,
-  MIN_SIGN_OFF_MAT,
   MOCK_CARD,
   ORCA_LOGO_OFFSET_X,
   ORCA_LOGO_OFFSET_Y,
   ORCA_LOGO_PATH,
   ORCA_LOGO_VIEWBOX_H,
   ORCA_LOGO_VIEWBOX_W,
-  SIGN_OFF_LABEL,
   normalizeState
 } from './card-design.mjs'
 import { parseInlineRuns, parseMarkdownBlocks } from './markdown.mjs'
@@ -558,7 +555,7 @@ function messageBlocks(msg) {
 function planCard(ctx, state, card) {
   const layout = LAYOUT[state.preset]
   const matPx = state.backdrop === 'none' ? 0 : state.mat
-  const signOffOnMat = state.backdrop !== 'none' && matPx >= MIN_SIGN_OFF_MAT
+  const hasLift = state.backdrop !== 'none' && matPx > 0
   const contentW = layout.width - layout.gutterPx * 2
   const bodyLH = Math.round(BODY_FONT_SIZE * 1.58)
   const titleLH = Math.round(layout.titleSizePx * 1.375)
@@ -618,14 +615,13 @@ function planCard(ctx, state, card) {
   const captionBandH = layout.captionPadYPx * 2 + 34
   const cardHeight = captionBandY + captionBandH
 
-  const signOffH = signOffOnMat ? layout.signatureGapPx + 18 : 0
   const totalW = layout.width + matPx * 2
-  const totalH = cardHeight + matPx * 2 + signOffH
+  const totalH = cardHeight + matPx * 2
 
   return {
     layout,
     matPx,
-    signOffOnMat,
+    hasLift,
     contentW,
     bodyLH,
     codeFontSize,
@@ -661,7 +657,7 @@ export function renderShareCardToCanvas(rawState, card = MOCK_CARD, scale = 2) {
   const cardW = plan.layout.width
   const cardH = plan.cardHeight
 
-  if (plan.signOffOnMat) {
+  if (plan.hasLift) {
     ctx.save()
     ctx.shadowColor = 'rgba(2, 10, 18, 0.42)'
     ctx.shadowBlur = 32
@@ -764,14 +760,7 @@ export function renderShareCardToCanvas(rawState, card = MOCK_CARD, scale = 2) {
   ctx.textBaseline = 'top'
   ctx.font = nameFont
   ctx.fillStyle = palette.fg
-  if (plan.signOffOnMat) {
-    ctx.fillText(safeName, nameX, capCenterY - 8)
-  } else {
-    ctx.fillText(safeName, nameX, capCenterY - 14)
-    ctx.font = dateFont
-    ctx.fillStyle = palette.mutedFg
-    ctx.fillText(truncateSingleLine(ctx, SIGN_OFF_LABEL, nameMaxW, dateFont), nameX, capCenterY + 3)
-  }
+  ctx.fillText(safeName, nameX, capCenterY - 8)
 
   ctx.textAlign = 'right'
   if (paramsText) {
@@ -792,22 +781,6 @@ export function renderShareCardToCanvas(rawState, card = MOCK_CARD, scale = 2) {
   ctx.strokeStyle = palette.cardRing
   ctx.lineWidth = 1
   ctx.stroke()
-
-  if (plan.signOffOnMat) {
-    const isLightGround = LIGHT_BACKDROPS.has(state.backdrop)
-    const signY = cardY + cardH + plan.layout.signatureGapPx
-    ctx.font = `500 12px ${SANS_STACK}`
-    const textW = ctx.measureText(SIGN_OFF_LABEL).width
-    const smW = 17
-    const smH = 11
-    const gap = 6
-    const startX = (plan.totalW - (smW + gap + textW)) / 2
-    const signInk = isLightGround ? 'rgba(32, 66, 76, 0.78)' : 'rgba(255, 255, 255, 0.85)'
-    drawOrcaMark(ctx, startX, signY + 2.5, smW, smH, signInk)
-    ctx.textBaseline = 'top'
-    ctx.fillStyle = signInk
-    ctx.fillText(SIGN_OFF_LABEL, startX + smW + gap, signY + 1.5)
-  }
 
   return {
     canvas,

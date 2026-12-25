@@ -4,7 +4,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, assert, mountWorker, test } from 'orca/testing'
 import * as main from './worker'
-import { buildEnvironmentCliArgs, capTranscriptMessages, normalizeEnvironmentSelector } from './orcaCli'
+import {
+  buildEnvironmentCliArgs,
+  capTranscriptMessages,
+  normalizeEnvironmentSelector,
+  pickActiveSessionId
+} from './orcaCli'
 
 // Minimal valid 1x1 transparent PNG
 const SAMPLE_PNG_BASE64 =
@@ -382,4 +387,47 @@ test('capTranscriptMessages truncates long messages and keeps newest turns under
   assert.equal(res.messages[res.messages.length - 1].text.endsWith('\n… [truncated]'), true)
   const serializedBytes = Buffer.byteLength(JSON.stringify(res.messages), 'utf8')
   assert.equal(serializedBytes <= 750 * 1024, true)
+})
+
+test('pickActiveSessionId matches active worktree id, newest updatedAt, displayName fallback, and null', () => {
+  const sessions = [
+    {
+      id: 'sess-newest-b',
+      title: 'B newest',
+      workspace: 'repo-b',
+      worktreeId: 'wt-b',
+      agent: 'claude',
+      kind: 'chat' as const,
+      state: 'done',
+      updatedAt: 3000,
+      preview: 'latest'
+    },
+    {
+      id: 'sess-older-b',
+      title: 'B older',
+      workspace: 'repo-b',
+      worktreeId: 'wt-b',
+      agent: 'pi',
+      kind: 'chat' as const,
+      state: 'done',
+      updatedAt: 2000,
+      preview: 'older'
+    },
+    {
+      id: 'sess-a',
+      title: 'A chat',
+      workspace: 'Repo Alpha',
+      worktreeId: 'wt-a',
+      agent: 'antigravity',
+      kind: 'chat' as const,
+      state: 'working',
+      updatedAt: 1000,
+      preview: 'hi'
+    }
+  ]
+
+  assert.equal(pickActiveSessionId(sessions, { id: 'wt-b', displayName: 'repo-b' }), 'sess-newest-b')
+  assert.equal(pickActiveSessionId(sessions, { id: 'wt-missing', displayName: 'Repo Alpha' }), 'sess-a')
+  assert.equal(pickActiveSessionId(sessions, { id: 'wt-none', displayName: 'Other' }), null)
+  assert.equal(pickActiveSessionId(sessions, null), null)
 })

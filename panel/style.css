@@ -1091,14 +1091,6 @@ input[type='range']::-moz-range-thumb {
   background: transparent;
 }
 
-.sc-mark.light-ink {
-  color: rgba(32, 66, 76, 0.78);
-}
-
-.sc-mark.dark-ink {
-  color: rgba(255, 255, 255, 0.85);
-}
-
 .sc-caption-body {
   min-width: 0;
   flex: 1;
@@ -1137,25 +1129,4 @@ input[type='range']::-moz-range-thumb {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.sc-signoff {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
-}
-
-.sc-signoff-text {
-  font-size: 12px;
-  font-weight: 500;
-  letter-spacing: 0.025em;
-}
-
-.sc-signoff-text.light-ink {
-  color: rgba(32, 66, 76, 0.78);
-}
-
-.sc-signoff-text.dark-ink {
-  color: rgba(255, 255, 255, 0.85);
 }

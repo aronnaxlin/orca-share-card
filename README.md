@@ -16,7 +16,8 @@ Render local or remote paired-server Orca agent conversations into crisp `2x` sh
 
 - **双尺寸预设 / Two layout presets**: `Chat`（`360px` 宽）与 `Post`（`560px` 宽），均以 `2x` DPR 高清 Canvas 导出 PNG。
 - **独立明暗卡片主题 / Isolated Light & Dark cards**: 卡片本身可独立切换 `Light` / `Dark`，不受 Orca 宿主界面主题影响；面板 Chrome 自动跟随宿主主题。
-- **6 种背景与可调画框 / 6 backdrops & adjustable mat**: `None` / `Deep Sea` / `Shallow` / `Aurora` / `Ocean` / `Sunset`，画框留白 `0..96px`（步进 `4px`）。
+- **6 种背景与可调画框 / 6 backdrops & adjustable mat**: `None` / `Deep Sea` / `Shallow` / `Aurora` / `Ocean` / `Sunset`，画框留白 `0..96px`（步进 `4px`），四边对称留白、**背景无多余水印字样**，卡片 caption 使用无底框的 Orca 官方原生 SVG 标识。
+- **自动跟随当前会话 / Active session auto-follow**: 展开侧边栏或重新聚焦面板时，自动通过 `orca worktree ps --json`（`isActive`）匹配当前活跃工作区对应会话（无活跃工作区时回退到最近更新的会话）；手动切换下拉框后暂停自动跳动，点 Refresh 可恢复跟随。
 - **完整 Markdown 渲染 / Full Markdown support**: DOM 预览与 Canvas 导出双端一致，支持标题、粗体、斜体、行内代码（含 `` **`code`** ``）、链接、引用块、无序/有序列表、GFM 管道表格（含对齐与 `\|` 转义）、围栏代码块（软换行与语言标签）及分割线。
 - **预览优先的紧凑界面 / Preview-first compact UI**: 在 ~400px 窄侧边栏中卡片预览占据 **~74%** 高度；顶部压缩为紧凑工具带（机器/会话/刷新、`Turns` 弹出勾选与 `Last 2`/`Last 4`/`All` 快捷 chip、`Chat`/`Post` 与 `Light`/`Dark` 分段、`Mat` 与 `Backdrop` 弹出控件）。
 - **真实用户与 Agent 标识 / Real username & agent labels**: 轮次列表不再笼统标注 `You/AI`，而是自动显示当前系统用户名（可在 `Options` 中自定义覆盖）以及具体 Agent 名称（如 `Claude`、`Antigravity`、`Codex`、`Pi`、`OpenCode`、`Gemini`）。

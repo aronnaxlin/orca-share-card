@@ -19,6 +19,7 @@ export interface ShareSessionSummary {
   id: string
   title: string
   workspace: string | null
+  worktreeId?: string | null
   agent: string
   kind: 'chat' | 'terminal'
   state: string
@@ -84,6 +85,8 @@ declare module 'orca' {
       output: {
         sessions: ShareSessionSummary[]
         environment: string
+        activeWorktreeId?: string | null
+        activeSessionId?: string | null
         cliPath: string | null
         error?: string
         errorCode?: string

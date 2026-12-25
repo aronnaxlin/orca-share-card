@@ -33,6 +33,8 @@ export interface OrcaCliAdapter {
   listSessions(environment?: string): Promise<{
     sessions: ShareSessionSummary[]
     environment: string
+    activeWorktreeId?: string | null
+    activeSessionId?: string | null
     cliPath: string | null
     error?: string
     errorCode?: string
@@ -350,6 +352,71 @@ export function capTranscriptMessages(
   return { messages: kept, limited }
 }
 
+interface ActiveWorktreeInfo {
+  id: string | null
+  displayName: string | null
+  activeAgentSessionId: string | null
+}
+
+async function queryActiveWorktree(
+  cliPath: string,
+  environment: string,
+  timeoutMs = 5_000
+): Promise<ActiveWorktreeInfo | null> {
+  // Use `worktree ps --json` instead of `worktree show --worktree active`, because `active`
+  // resolves the subprocess cwd rather than the Orca Desktop UI's focused workspace.
+  const res = await runCliJson(
+    cliPath,
+    buildEnvironmentCliArgs(environment, ['worktree', 'ps', '--json']),
+    timeoutMs
+  )
+  if (!res.ok) return null
+  const worktrees = (res.result as { worktrees?: Record<string, unknown>[] } | null)?.worktrees
+  if (!Array.isArray(worktrees) || worktrees.length === 0) return null
+  const active = worktrees
+    .filter((w) => w && w.isActive === true)
+    .sort((a, b) => {
+      const la = typeof a.lastActivityAt === 'number' ? a.lastActivityAt : 0
+      const lb = typeof b.lastActivityAt === 'number' ? b.lastActivityAt : 0
+      return lb - la
+    })[0]
+  if (!active) return null
+  const id = typeof active.worktreeId === 'string' && active.worktreeId.trim() ? active.worktreeId.trim() : null
+  const displayName =
+    typeof active.displayName === 'string' && active.displayName.trim() ? active.displayName.trim() : null
+  const agents = Array.isArray(active.agents) ? (active.agents as Record<string, unknown>[]) : []
+  const firstAgentId =
+    agents[0] && typeof agents[0].orcaSessionId === 'string' && agents[0].orcaSessionId.trim()
+      ? agents[0].orcaSessionId.trim()
+      : null
+  if (!id && !displayName && !firstAgentId) return null
+  return { id, displayName, activeAgentSessionId: firstAgentId }
+}
+
+export function pickActiveSessionId(
+  sessions: readonly ShareSessionSummary[],
+  activeWorktree: {
+    id?: string | null
+    displayName?: string | null
+    activeAgentSessionId?: string | null
+  } | null
+): string | null {
+  if (!activeWorktree || sessions.length === 0) return null
+  if (activeWorktree.activeAgentSessionId) {
+    const bySession = sessions.find((s) => s.id === activeWorktree.activeAgentSessionId)
+    if (bySession) return bySession.id
+  }
+  if (activeWorktree.id) {
+    const byId = sessions.find((s) => s.worktreeId && s.worktreeId === activeWorktree.id)
+    if (byId) return byId.id
+  }
+  if (activeWorktree.displayName) {
+    const byName = sessions.find((s) => s.workspace && s.workspace === activeWorktree.displayName)
+    if (byName) return byName.id
+  }
+  return null
+}
+
 export function createOrcaCliAdapter(): OrcaCliAdapter {
   return {
     cliPath(): string | null {
@@ -380,10 +447,9 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
       }
 
       // NOTE: Never pass --environment to `environment list` — it always reads the local pairing store.
-      const [envRes, hostRes, wtRes] = await Promise.all([
+      const [envRes, hostRes] = await Promise.all([
         runCliJson(cliPath, ['environment', 'list', '--json'], 10_000),
-        runCliJson(cliPath, ['host', 'list', '--json'], 8_000),
-        runCliJson(cliPath, ['worktree', 'current', '--json'], 5_000)
+        runCliJson(cliPath, ['host', 'list', '--json'], 8_000)
       ])
 
       let localName = localNameDefault
@@ -449,19 +515,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         }
       }
 
-      let detectedEnvironment = 'local'
-      if (wtRes.ok) {
-        const wtEnv = (wtRes.result as { worktree?: { environment?: Record<string, unknown> } } | null)
-          ?.worktree?.environment
-        const envId = typeof wtEnv?.id === 'string' && wtEnv.id.trim() ? wtEnv.id.trim() : ''
-        const envName = typeof wtEnv?.name === 'string' && wtEnv.name.trim() ? wtEnv.name.trim() : ''
-        const rawDetected = envId || envName
-        if (rawDetected) {
-          detectedEnvironment = rawDetected
-        }
-      } else if (process.env.ORCA_ENVIRONMENT?.trim()) {
-        detectedEnvironment = process.env.ORCA_ENVIRONMENT.trim()
-      }
+      const detectedEnvironment = process.env.ORCA_ENVIRONMENT?.trim() || 'local'
 
       const pairedList = Array.from(pairedById.values()).sort((a, b) => b.lastUsedAt - a.lastUsedAt)
       const environments: ShareEnvironmentOption[] = [
@@ -497,11 +551,16 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         }
       }
       const timeoutMs = env === 'local' ? DEFAULT_TIMEOUT_MS : REMOTE_LIST_TIMEOUT_MS
-      const res = await runCliJson(cliPath, buildEnvironmentCliArgs(env, ['agent', 'list', '--json']), timeoutMs)
+      const [res, activeWt] = await Promise.all([
+        runCliJson(cliPath, buildEnvironmentCliArgs(env, ['agent', 'list', '--json']), timeoutMs),
+        queryActiveWorktree(cliPath, env, 5_000)
+      ])
       if (!res.ok) {
         return {
           sessions: [],
           environment: env,
+          activeWorktreeId: null,
+          activeSessionId: null,
           cliPath,
           error: res.error || 'orca agent list failed',
           ...(res.errorCode ? { errorCode: res.errorCode } : {})
@@ -517,6 +576,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
           id,
           title: typeof item.title === 'string' && item.title.trim() ? item.title.trim() : 'Untitled session',
           workspace: typeof item.workspace === 'string' && item.workspace.trim() ? item.workspace.trim() : null,
+          worktreeId: typeof item.worktreeId === 'string' && item.worktreeId.trim() ? item.worktreeId.trim() : null,
           agent: typeof item.agent === 'string' && item.agent.trim() ? item.agent.trim() : 'agent',
           kind: item.kind === 'chat' ? 'chat' : 'terminal',
           state: typeof item.state === 'string' ? item.state : 'unknown',
@@ -525,7 +585,14 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         })
       }
       sessions.sort((a, b) => b.updatedAt - a.updatedAt)
-      return { sessions, environment: env, cliPath }
+      const activeSessionId = pickActiveSessionId(sessions, activeWt)
+      return {
+        sessions,
+        environment: env,
+        activeWorktreeId: activeWt?.id ?? null,
+        activeSessionId,
+        cliPath
+      }
     },
 
     async readSession(sessionId: string, limit = 100, environment = 'local'): Promise<ShareSessionTranscript> {

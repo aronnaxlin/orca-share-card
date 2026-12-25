@@ -5,15 +5,12 @@ import {
   CHAT_SHARE_BACKDROPS,
   DEFAULT_MAT,
   LAYOUT,
-  LIGHT_BACKDROPS,
-  MIN_SIGN_OFF_MAT,
   MOCK_CARD,
   ORCA_LOGO_OFFSET_X,
   ORCA_LOGO_OFFSET_Y,
   ORCA_LOGO_PATH,
   ORCA_LOGO_VIEWBOX_H,
   ORCA_LOGO_VIEWBOX_W,
-  SIGN_OFF_LABEL,
   buildCardData,
   formatAgentName,
   normalizeState
@@ -58,6 +55,8 @@ let activeTranscript = {
 }
 let selectedIds = new Set(activeTranscript.messages.map((m) => m.id))
 let hasAutoLoaded = false
+let userManuallyPickedSession = false
+let lastFollowCheckAt = 0
 let lastToggledIndex = -1
 
 const toolbarEl = document.getElementById('panel-toolbar')
@@ -305,7 +304,7 @@ function renderMarkdownDom(text) {
 function buildCardDom(cardData) {
   const layout = LAYOUT[state.preset]
   const matPx = state.backdrop === 'none' ? 0 : state.mat
-  const signOffOnMat = state.backdrop !== 'none' && matPx >= MIN_SIGN_OFF_MAT
+  const hasLift = state.backdrop !== 'none' && matPx > 0
 
   const root = document.createElement('div')
   root.className = `share-card-root ${state.theme === 'light' ? 'light-scope' : 'dark-scope'}`
@@ -317,7 +316,7 @@ function buildCardDom(cardData) {
   }
 
   const card = document.createElement('div')
-  card.className = 'sc-card' + (signOffOnMat ? ' has-lift' : '')
+  card.className = 'sc-card' + (hasLift ? ' has-lift' : '')
   card.style.width = `${layout.width}px`
   card.style.borderRadius = `${layout.radiusPx}px`
 
@@ -376,12 +375,6 @@ function buildCardDom(cardData) {
   capName.className = 'sc-caption-name'
   capName.textContent = cardData.meta.name
   capBody.appendChild(capName)
-  if (!signOffOnMat) {
-    const sub = document.createElement('div')
-    sub.className = 'sc-caption-sub'
-    sub.textContent = SIGN_OFF_LABEL
-    capBody.appendChild(sub)
-  }
   caption.appendChild(capBody)
 
   const capParams = document.createElement('div')
@@ -397,19 +390,6 @@ function buildCardDom(cardData) {
 
   card.appendChild(caption)
   root.appendChild(card)
-
-  if (signOffOnMat) {
-    const isLightGround = LIGHT_BACKDROPS.has(state.backdrop)
-    const sign = document.createElement('div')
-    sign.className = 'sc-signoff'
-    sign.style.marginTop = `${layout.signatureGapPx}px`
-    sign.appendChild(createMarkEl({ small: true, tone: isLightGround ? 'light-ink' : 'dark-ink' }))
-    const label = document.createElement('span')
-    label.className = `sc-signoff-text ${isLightGround ? 'light-ink' : 'dark-ink'}`
-    label.textContent = SIGN_OFF_LABEL
-    sign.appendChild(label)
-    root.appendChild(sign)
-  }
 
   return root
 }
@@ -872,7 +852,11 @@ async function loadEnvironmentsList({ preserveSelection = true } = {}) {
     const res = await window.orca.plugin.request('share.listEnvironments')
     environments = Array.isArray(res?.environments) ? res.environments : []
     if (!preserveSelection || !activeEnvironment) {
-      activeEnvironment = res?.selectedEnvironment || 'local'
+      if (res?.detectedEnvironment && res.detectedEnvironment !== 'local') {
+        activeEnvironment = res.detectedEnvironment
+      } else {
+        activeEnvironment = res?.selectedEnvironment || 'local'
+      }
     }
     renderEnvironmentOptions()
   } catch (err) {
@@ -897,13 +881,14 @@ async function applySelectedEnvironment(env) {
     }
   }
   hasAutoLoaded = false
+  userManuallyPickedSession = false
   sessions = []
   activeSessionId = DEMO_SESSION_ID
   renderSessionOptions()
-  await loadSessionsList()
+  await loadSessionsList({ followActive: true })
 }
 
-async function loadSessionsList() {
+async function loadSessionsList({ followActive = true } = {}) {
   if (!window.orca?.plugin?.request) return
   refreshSessionsBtn.disabled = true
   const envLabel = resolveActiveEnvironmentLabel()
@@ -928,11 +913,20 @@ async function loadSessionsList() {
         return
       }
     }
-    if (!hasAutoLoaded && sessions.length > 0 && activeSessionId === DEMO_SESSION_ID) {
-      hasAutoLoaded = true
-      const preferred = sessions.find((s) => s.preview && s.preview.length > 0) || sessions[0]
-      await loadSelectedSession(preferred.id)
-      return
+    if (followActive && !userManuallyPickedSession && sessions.length > 0) {
+      const matchedActive =
+        res?.activeSessionId && sessions.some((s) => s.id === res.activeSessionId)
+          ? res.activeSessionId
+          : null
+      const preferred =
+        (matchedActive ? sessions.find((s) => s.id === matchedActive) : null) ||
+        sessions.find((s) => s.preview && s.preview.length > 0) ||
+        sessions[0]
+      if (preferred && (!hasAutoLoaded || preferred.id !== activeSessionId)) {
+        hasAutoLoaded = true
+        await loadSelectedSession(preferred.id)
+        return
+      }
     }
     setStatus(`${sessions.length} sessions · ${envLabel}`, '')
   } catch (err) {
@@ -1033,13 +1027,15 @@ customEnvInputEl.addEventListener('keydown', (event) => {
 
 sessionSelectEl.addEventListener('change', () => {
   hasAutoLoaded = true
+  userManuallyPickedSession = true
   void loadSelectedSession(sessionSelectEl.value)
 })
 
 refreshSessionsBtn.addEventListener('click', () => {
+  userManuallyPickedSession = false
   void (async () => {
     await loadEnvironmentsList({ preserveSelection: true })
-    await loadSessionsList()
+    await loadSessionsList({ followActive: true })
   })()
 })
 
@@ -1122,6 +1118,19 @@ filenameTemplateInputEl.addEventListener('input', () => {
 copyBtn.addEventListener('click', () => void handleCopyImage())
 saveAsBtn.addEventListener('click', () => void handleSaveAs())
 window.addEventListener('resize', fitPreview)
+
+async function followActiveOnReveal() {
+  if (!window.orca?.plugin?.request || userManuallyPickedSession) return
+  if (document.visibilityState === 'hidden') return
+  const now = Date.now()
+  if (now - lastFollowCheckAt < 1500) return
+  lastFollowCheckAt = now
+  await loadSessionsList({ followActive: true })
+}
+window.addEventListener('focus', () => void followActiveOnReveal())
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') void followActiveOnReveal()
+})
 
 document.addEventListener('pointerdown', (event) => {
   if (!openPopover) return
@@ -1220,6 +1229,6 @@ if (window.orca?.plugin?.request) {
   void (async () => {
     await loadStatus()
     await loadEnvironmentsList({ preserveSelection: false })
-    await loadSessionsList()
+    await loadSessionsList({ followActive: true })
   })()
 }
