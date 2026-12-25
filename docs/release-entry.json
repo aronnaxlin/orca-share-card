@@ -4,21 +4,31 @@
     "path": "/data/projects/orca-share-card-plugin/orca-share-card",
     "pluginKey": "local.share-card",
     "entry": {
-      "version": "0.1.0",
-      "commit": "796f61820e8381dfadfae5a2f0064239a9be4626",
-      "contentHash": "221e31146ad6466cc5457cae46fbb4766e1d78dacf58b6b29964e1c4b1d33ca9",
+      "version": "0.2.0",
+      "commit": "167a9e03fb79710e53ea1ef25429beee2ed254b1",
+      "contentHash": "4e92c8447a5679b62cadd83cc743b091d8eac3f00741f7e47e70e7c30c4eafc9",
       "execution": "trusted-worker",
-      "minimumOrca": "1.4.248",
+      "minimumOrca": "1.4.291",
       "name": "Share Card",
       "contributes": [
         {
           "kind": "panels",
           "name": "Share Card"
+        },
+        {
+          "kind": "events",
+          "name": "workspace.changed"
+        },
+        {
+          "kind": "events",
+          "name": "agent.status.changed"
         }
       ],
       "capabilities": [
         "storage:own",
-        "notifications:show"
+        "notifications:show",
+        "workspace:read",
+        "agent:read"
       ],
       "images": {
         "icon": {
