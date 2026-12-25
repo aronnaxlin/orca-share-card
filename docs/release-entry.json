@@ -5,8 +5,8 @@
     "pluginKey": "local.share-card",
     "entry": {
       "version": "0.1.0",
-      "commit": "7d2baa999579664f03c47e5ad8f59950d81d9d7d",
-      "contentHash": "247ccb906814ee9d11e1bda2f98786cee459b888bed9d5ce3181eefd26ac8cbf",
+      "commit": "1506740527772b5a5a49ca41fc6ab72172992147",
+      "contentHash": "a006d9075b578990fc8c36b7d9822d412a74fd19139b2ccf4496e640e4bab70a",
       "execution": "trusted-worker",
       "minimumOrca": "1.4.248",
       "name": "Share Card",
@@ -24,7 +24,7 @@
         "icon": {
           "path": "assets/icon.png",
           "alt": "Share Card",
-          "sha256": "afab3e2c9f8518f4d31ffa9de79c895857baccde3f67e75c5f549c223535da92",
+          "sha256": "0379217911d0a898b346b037ef87b13561656748289366f79f4f44e75a30c532",
           "width": 256,
           "height": 256
         }
