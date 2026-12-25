@@ -1,21 +1,30 @@
 NOTICE
 ======
 
-This plugin (`orca-share-card`) includes layout constants, backdrop gradient
-definitions, and design specifications adapted from Lody:
+Orca Share Card (`orca-share-card`)
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This project ports the share-card visual experience from Lody to Orca and
+includes layout constants, backdrop gradient definitions, and design
+specifications adapted from Lody:
 
   Repository: https://github.com/LodyAI/Lody
   Source file: packages/components/src/components/share-card/chat-share-card.tsx
-  License: Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+  License: Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
 
 Adapted elements in `panel/card-design.mjs` and `panel/canvas-export.mjs`:
-- Destination preset widths and interior spacing grid (chat: 360px, post: 560px)
-- Mat slider bounds (`MIN_MAT`, `MAX_MAT`, `MAT_STEP`, `MIN_SIGN_OFF_MAT`, `DEFAULT_MAT`)
+- Layout preset widths and interior spacing grid (`chat`: 360px, `post`: 560px)
+- Mat slider bounds and defaults (`MIN_MAT`, `MAX_MAT`, `MAT_STEP`, `DEFAULT_MAT`)
 - Six backdrop presets (`none`, `lody`, `welcome`, `aurora`, `ocean`, `sunset`)
-- Fixed single-gutter layout rhythm and sign-off fallback behavior
+- Single-gutter card rhythm and elevated card-on-mat presentation
 
 Modifications made for Orca:
-- Replaced React/StyleX/MarkdownRenderer implementation with dependency-free
-  HTML/CSS DOM preview and pure Canvas 2D PNG exporter.
-- Added pinned light/dark card palettes isolated from the Orca host frame theme.
-- Rebranded default caption and sign-off labels to Orca Share Card.
+- Replaced React/StyleX rendering with a dependency-free HTML/CSS DOM preview
+  and a pure Canvas 2D PNG exporter (`panel/canvas-export.mjs`) with custom GFM
+  Markdown parsing (`panel/markdown.mjs`).
+- Added pinned light/dark card palettes isolated from Orca's host UI theme.
+- Replaced caption branding with the official Orca SVG mark and symmetrical
+  unwatermarked backdrop matting.
+- Added Orca Host API active-session follow, paired-server `--environment`
+  support, searchable full-height turn picker, Paste mode, and cross-platform
+  clipboard export.

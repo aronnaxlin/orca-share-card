@@ -29,7 +29,7 @@ import type {
   ShareSyncResult
 } from './protocol'
 
-const PLUGIN_VERSION = '0.2.0'
+const PLUGIN_VERSION = '0.2.1'
 const STORAGE_ENV_KEY = 'selectedEnvironment'
 const MAX_PNG_BYTES = 20 * 1024 * 1024
 const MAX_BASE64_CHARS = Math.ceil((MAX_PNG_BYTES * 4) / 3) + 128

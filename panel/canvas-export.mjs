@@ -1,7 +1,10 @@
-// Pure Canvas 2D exporter for Share Card (2x DPR PNG via canvas.toDataURL).
+// Pure Canvas 2D exporter for Orca Share Card (1x/2x/3x DPR PNG via canvas.toDataURL).
 // Renders headings, paragraphs, bold/italic/code/link inline runs, bullets, ordered lists,
 // blockquotes, pipe tables (with cell wrapping), horizontal rules, and fenced code blocks.
-// Layout dimensions and backdrops match Lody's Apache-2.0 Share Card spec (see ../NOTICE).
+// Adapted from Lody's Apache-2.0 share-card specification (https://github.com/LodyAI/Lody).
+// Modified for Orca Share Card: pure Canvas 2D renderer with official Orca Path2D mark,
+// symmetrical backdrop mat without watermark text, and isolated light/dark card palettes.
+// Licensed under the Apache License, Version 2.0. See ../LICENSE and ../NOTICE.
 
 import {
   BODY_FONT_SIZE,

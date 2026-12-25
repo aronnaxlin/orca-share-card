@@ -4,7 +4,7 @@
 //   push following both local and paired cloud-server workspaces (`runtime:<id>`).
 // - Full-height Turn Picker sheet with search, grouped Q&A Exchange cards, 1-click Share,
 //   Newest/Oldest sort, Picked filter, and Paste mode for messages older than CLI's 100-entry cap.
-// - Distinct session naming (e.g. `Obsidian Keeper / Home Chat` vs `Obsidian Keeper / PaddleOCR MCP Tool Check`).
+// - Distinct session naming (Bot Home Chat vs topic chats).
 import {
   BACKDROP_META,
   CHAT_SHARE_BACKDROPS,

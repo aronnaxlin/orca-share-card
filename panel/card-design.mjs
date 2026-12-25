@@ -1,8 +1,10 @@
 // deslop-ignore-file 01 06 -- intentional Apache-2.0 Lody share-card photo-mat backdrop presets
-// Design constants, backdrop presets, and palettes ported from Lody (Apache-2.0):
+// Adapted from Lody (Apache License, Version 2.0):
 //   https://github.com/LodyAI/Lody
 //   packages/components/src/components/share-card/chat-share-card.tsx
-// Licensed under the Apache License, Version 2.0. See ../NOTICE for attribution.
+// Modified for Orca Share Card: replaced React/StyleX with standalone design constants,
+// added pinned isolated light/dark card palettes, official Orca SVG path, and agent name formatter.
+// Licensed under the Apache License, Version 2.0. See ../LICENSE and ../NOTICE.
 
 export { parseInlineRuns, parseMarkdownBlocks } from './markdown.mjs'
 
@@ -196,37 +198,35 @@ export function formatAgentName(raw) {
 }
 
 export const MOCK_CARD = {
-  title: 'Orca Share Card · Markdown 全能力演示',
+  title: 'Share Card · Markdown Preview',
   agent: 'antigravity',
   meta: {
     name: 'Orca · Antigravity',
-    params: ['HTML Panel', '2x PNG'],
+    params: ['Chat', '2x PNG'],
     date: '2026-12-25'
   },
   messages: [
     {
       id: 'm1',
       role: 'user',
-      text: '总结一下 Share Card 插件第二阶段的核心能力对比，以及导出流程。'
+      text: 'Summarize how Share Card renders and exports a conversation.'
     },
     {
       id: 'm2',
       role: 'assistant',
       text:
-        '> 设计原则：预览渲染留在 `sandboxed-ui`，CLI 抓取、写盘与 `xclip` 剪贴板全部由 `trusted-worker` 承担。\n\n' +
-        '### 导出路径对比\n\n' +
-        '| 路径 | 目标位置 | 大小上限 | 适用场景 |\n' +
-        '| --- | --- | --- | --- |\n' +
-        '| **Save PNG** | `~/Downloads` | 20 MiB（分片） | 一键静默落盘 |\n' +
-        '| **Copy Image** | 系统剪贴板 | `xclip` / `wl-copy` | 直接粘贴聊天 |\n' +
-        '| **Save As…** | 宿主对话框 | 64 MiB | 桌面端自选目录 |\n\n' +
-        '### 完整导出步骤\n\n' +
-        '1. 通过 `orca agent read --json` 拉取结构化对话\n' +
-        '2. 勾选需要分享的 *User / Assistant* 轮次\n' +
-        '3. 面板用 `2x` Canvas 导出，超过阈值自动分片回传\n\n' +
+        '> Adapted from **Lody**\'s share-card layout into Orca with live DOM preview and crisp `2x` Canvas export.\n\n' +
+        '### Export Options\n\n' +
+        '| Action | Destination | Notes |\n' +
+        '| --- | --- | --- |\n' +
+        '| **Copy** | System clipboard | macOS, Linux & Windows |\n' +
+        '| **Save As…** | Native save dialog | Remembers last folder |\n\n' +
+        '1. Follow the active local or paired-server session automatically\n' +
+        '2. Pick turns via search, Q&A groups, or *Paste* mode for older history\n' +
+        '3. Export a clean PNG with isolated **Light / Dark** themes\n\n' +
         '```ts\n' +
-        "const res = await orca.plugin.request('share.uploadCommit', { uploadId });\n" +
-        'console.log(res.action, res.bytes);\n' +
+        "const card = await orca.plugin.request('share.syncActive', { followActive: true });\n" +
+        'console.log(card.activeEnvironment, card.sessions.length);\n' +
         '```'
     }
   ]

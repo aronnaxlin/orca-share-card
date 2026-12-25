@@ -67,16 +67,6 @@ function isExecutable(file: string, platform: string): boolean {
   }
 }
 
-function isReadableFile(file: string): boolean {
-  try {
-    if (!statSync(file).isFile()) return false
-    accessSync(file, constants.R_OK)
-    return true
-  } catch {
-    return false
-  }
-}
-
 function defaultFindBinary(
   name: string,
   extraPaths: readonly string[] = [],
@@ -110,9 +100,7 @@ function buildClipboardEnv(
     if (!env.DISPLAY && !env.WAYLAND_DISPLAY) {
       env.DISPLAY = ':0'
     }
-    if (!env.XAUTHORITY && isReadableFile('/run/kibotos/desktop/Xauthority')) {
-      env.XAUTHORITY = '/run/kibotos/desktop/Xauthority'
-    }
+
   }
   return env
 }

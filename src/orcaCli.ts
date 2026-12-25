@@ -60,14 +60,6 @@ function isRunnable(file: string): boolean {
   }
 }
 
-function fileExists(file: string): boolean {
-  try {
-    return statSync(file).isFile()
-  } catch {
-    return false
-  }
-}
-
 function resourcesFromEntry(entry: string | undefined): string | null {
   if (!entry) return null
   const parts = entry.split(/[\\/]/)
@@ -107,8 +99,6 @@ export function resolveOrcaCliPath(): string | null {
   }
 
   if (platform === 'linux') {
-    add('/data/appdata/orca/config/linux-orca-cli-shim/orca-ide')
-    add('/data/appdata/orca/config/linux-orca-cli-shim/orca')
     add('/opt/Orca/resources/bin/orca-ide')
     if (home) add(join(home, '.local', 'bin', 'orca-ide'))
   }
@@ -219,8 +209,8 @@ function cleanStr(raw: unknown): string | null {
 
 /**
  * Resolves a human-distinguishable conversation title from Orca's `worktree ps` + `agent list` fields.
- * For Bot workspaces (e.g. "Obsidian Keeper"), distinguishes "Home Chat" vs topic chats like
- * "PaddleOCR MCP Tool Check" instead of collapsing every session to the Bot name.
+ * For Bot workspaces (e.g. "Ops Bot"), distinguishes "Home Chat" vs topic chats like
+ * "Deploy Pipeline Check" instead of collapsing every session to the Bot name.
  */
 export function resolveSessionTitle(input: {
   activityTitle?: string | null
@@ -325,16 +315,7 @@ export function pickBestSessionId(
 export const pickActiveSessionId = pickBestSessionId
 
 function buildCliEnv(): Record<string, string | undefined> {
-  const env: Record<string, string | undefined> = { ...process.env }
-  if (process.platform === 'linux' && !env.ORCA_USER_DATA_PATH && !env.XDG_CONFIG_HOME) {
-    const home = env.HOME || homedir()
-    const defaultRuntime = join(home, '.config', 'orca', 'orca-runtime.json')
-    const customRuntime = '/data/appdata/orca/config/orca-runtime.json'
-    if (!fileExists(defaultRuntime) && fileExists(customRuntime)) {
-      env.ORCA_USER_DATA_PATH = '/data/appdata/orca/config'
-    }
-  }
-  return env
+  return { ...process.env }
 }
 
 function killProcessTree(child: ReturnType<typeof spawn>): void {
@@ -605,7 +586,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
       const timeoutMs = env === 'local' ? DEFAULT_TIMEOUT_MS : REMOTE_LIST_TIMEOUT_MS
       // Run `agent list` and `worktree ps` in parallel (same wall-clock RTT):
       // `agent list` is the complete session inventory; `worktree ps` enriches per-topic titles
-      // (e.g. Bot "Home Chat" vs "PaddleOCR MCP Tool Check") and `isActive` fallback.
+      // (e.g. Bot "Home Chat" vs "Deploy Pipeline Check") and `isActive` fallback.
       const [res, psRes] = await Promise.all([
         runCliJson(cliPath, buildEnvironmentCliArgs(env, ['agent', 'list', '--json']), timeoutMs),
         runCliJson(

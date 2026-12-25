@@ -83,7 +83,7 @@ test('share.getStatus returns outputDir, version, cliPath, platform, clipboard, 
   const worker = await mountWorker(main)
   const status = await worker.request('share.getStatus')
   assert.equal(status.outputDir, tempDir)
-  assert.equal(status.version, '0.2.0')
+  assert.equal(status.version, '0.2.1')
   assert.equal(status.cliPath, '/mock/orca-ide')
   assert.equal(status.platform, process.platform)
   assert.equal(typeof status.hostname, 'string')
@@ -442,20 +442,20 @@ test('resolveSessionTitle distinguishes Bot Home Chat vs topic conversations', (
   assert.equal(
     resolveSessionTitle({
       activityTitle: 'Home',
-      conversationName: 'Obsidian Keeper',
-      workspace: 'Obsidian Keeper',
-      bot: 'Obsidian Keeper'
+      conversationName: 'Ops Bot',
+      workspace: 'Ops Bot',
+      bot: 'Ops Bot'
     }),
     'Home Chat'
   )
   assert.equal(
     resolveSessionTitle({
-      activityTitle: 'PaddleOCR MCP Tool Check',
-      conversationName: 'Obsidian Keeper',
-      workspace: 'Obsidian Keeper',
-      bot: 'Obsidian Keeper'
+      activityTitle: 'Deploy Pipeline Check',
+      conversationName: 'Ops Bot',
+      workspace: 'Ops Bot',
+      bot: 'Ops Bot'
     }),
-    'PaddleOCR MCP Tool Check'
+    'Deploy Pipeline Check'
   )
   assert.equal(
     resolveSessionTitle({
@@ -498,14 +498,14 @@ test('resolveEnvironmentFromHostId maps local, ssh, and paired runtime hostIds a
       lastUsedAt: 0
     },
     {
-      id: 'env-memoh',
-      name: 'Memoh',
+      id: 'env-server',
+      name: 'Server',
       kind: 'paired' as const,
       platform: 'linux',
-      endpoint: 'wss://memoh.example.com',
-      runtimeId: 'rt-memoh-1',
-      installationId: 'inst-memoh-1',
-      pairedDeviceId: 'dev-memoh-1',
+      endpoint: 'wss://server.example.com',
+      runtimeId: 'rt-server-1',
+      installationId: 'inst-server-1',
+      pairedDeviceId: 'dev-server-1',
       lastUsedAt: 2000
     }
   ]
@@ -518,21 +518,21 @@ test('resolveEnvironmentFromHostId maps local, ssh, and paired runtime hostIds a
     environment: 'local',
     matchedKnown: true
   })
-  assert.deepEqual(resolveEnvironmentFromHostId('runtime:rt-memoh-1', singlePaired), {
-    environment: 'env-memoh',
+  assert.deepEqual(resolveEnvironmentFromHostId('runtime:rt-server-1', singlePaired), {
+    environment: 'env-server',
     matchedKnown: true
   })
-  assert.deepEqual(resolveEnvironmentFromHostId('runtime:env-memoh', singlePaired), {
-    environment: 'env-memoh',
+  assert.deepEqual(resolveEnvironmentFromHostId('runtime:env-server', singlePaired), {
+    environment: 'env-server',
     matchedKnown: true
   })
-  assert.deepEqual(resolveEnvironmentFromHostId('runtime:inst-memoh-1', singlePaired), {
-    environment: 'env-memoh',
+  assert.deepEqual(resolveEnvironmentFromHostId('runtime:inst-server-1', singlePaired), {
+    environment: 'env-server',
     matchedKnown: true
   })
   // Single paired server fallback when runtime key format differs
   assert.deepEqual(resolveEnvironmentFromHostId('runtime:other-alias', singlePaired), {
-    environment: 'env-memoh',
+    environment: 'env-server',
     matchedKnown: true
   })
 
@@ -559,9 +559,9 @@ test('pickBestSessionId prioritizes sessionId, strips runtime worktree prefix, a
     {
       id: 'sess-home',
       title: 'Home Chat',
-      workspace: 'Obsidian Keeper',
-      worktreeId: 'folder:bot-obsidian',
-      bot: 'Obsidian Keeper',
+      workspace: 'Ops Bot',
+      worktreeId: 'folder:bot-ops',
+      bot: 'Ops Bot',
       agent: 'antigravity',
       kind: 'chat' as const,
       state: 'done',
@@ -570,10 +570,10 @@ test('pickBestSessionId prioritizes sessionId, strips runtime worktree prefix, a
     },
     {
       id: 'sess-paddle',
-      title: 'PaddleOCR MCP Tool Check',
-      workspace: 'Obsidian Keeper',
-      worktreeId: 'folder:bot-obsidian',
-      bot: 'Obsidian Keeper',
+      title: 'Deploy Pipeline Check',
+      workspace: 'Ops Bot',
+      worktreeId: 'folder:bot-ops',
+      bot: 'Ops Bot',
       agent: 'pi',
       kind: 'chat' as const,
       state: 'working',
@@ -584,7 +584,7 @@ test('pickBestSessionId prioritizes sessionId, strips runtime worktree prefix, a
       id: 'sess-repo',
       title: 'Share Card',
       workspace: 'orca-share-card-plugin',
-      worktreeId: 'repo-1::/data/projects/orca-share-card-plugin',
+      worktreeId: 'repo-1::/home/dev/projects/share-card',
       agent: 'antigravity',
       kind: 'chat' as const,
       state: 'done',
@@ -597,21 +597,21 @@ test('pickBestSessionId prioritizes sessionId, strips runtime worktree prefix, a
   assert.equal(
     pickBestSessionId(sessions, {
       sessionIds: ['orca_session_id:sess-paddle'],
-      worktreeId: 'runtime:rt-memoh-1::folder:bot-obsidian'
+      worktreeId: 'runtime:rt-server-1::folder:bot-ops'
     }),
     'sess-paddle'
   )
   // Runtime-prefixed worktreeId matches bare folder worktreeId
   assert.equal(
     pickBestSessionId(sessions, {
-      worktreeId: 'runtime:rt-memoh-1::folder:bot-obsidian'
+      worktreeId: 'runtime:rt-server-1::folder:bot-ops'
     }),
     'sess-home'
   )
   // Path suffix fallback
   assert.equal(
     pickBestSessionId(sessions, {
-      path: '/data/projects/orca-share-card-plugin'
+      path: '/home/dev/projects/share-card'
     }),
     'sess-repo'
   )
@@ -638,12 +638,12 @@ test('share.syncActive immediately follows focused cloud server session, skips l
           lastUsedAt: 0
         },
         {
-          id: 'env-memoh',
-          name: 'Memoh',
+          id: 'env-server',
+          name: 'Server',
           kind: 'paired',
           platform: 'linux',
-          endpoint: 'wss://memoh.example.com',
-          runtimeId: 'rt-memoh-1',
+          endpoint: 'wss://server.example.com',
+          runtimeId: 'rt-server-1',
           lastUsedAt: 1798196000000
         }
       ]
@@ -654,14 +654,14 @@ test('share.syncActive immediately follows focused cloud server session, skips l
         cliPath: '/mock/orca-ide',
         environment,
         sessions:
-          environment === 'env-memoh'
+          environment === 'env-server'
             ? [
                 {
                   id: 'sess-paddle',
-                  title: 'PaddleOCR MCP Tool Check',
-                  workspace: 'Obsidian Keeper',
-                  worktreeId: 'folder:bot-obsidian',
-                  bot: 'Obsidian Keeper',
+                  title: 'Deploy Pipeline Check',
+                  workspace: 'Ops Bot',
+                  worktreeId: 'folder:bot-ops',
+                  bot: 'Ops Bot',
                   agent: 'pi',
                   kind: 'chat',
                   state: 'working',
@@ -671,9 +671,9 @@ test('share.syncActive immediately follows focused cloud server session, skips l
                 {
                   id: 'sess-home',
                   title: 'Home Chat',
-                  workspace: 'Obsidian Keeper',
-                  worktreeId: 'folder:bot-obsidian',
-                  bot: 'Obsidian Keeper',
+                  workspace: 'Ops Bot',
+                  worktreeId: 'folder:bot-ops',
+                  bot: 'Ops Bot',
                   agent: 'antigravity',
                   kind: 'chat',
                   state: 'done',
@@ -705,20 +705,20 @@ test('share.syncActive immediately follows focused cloud server session, skips l
   const host = mockHost({
     results: {
       'workspace.readContext': {
-        workspaceId: 'runtime:rt-memoh-1::folder:bot-obsidian',
+        workspaceId: 'runtime:rt-server-1::folder:bot-ops',
         branch: '',
-        displayName: 'Obsidian Keeper',
+        displayName: 'Ops Bot',
         terminals: []
       },
       'workspace.list': {
         workspaces: [
           {
-            id: 'runtime:rt-memoh-1::folder:bot-obsidian',
+            id: 'runtime:rt-server-1::folder:bot-ops',
             kind: 'folder',
-            name: 'Obsidian Keeper',
-            path: '/home/user/.orca/bots/obsidian-keeper',
+            name: 'Ops Bot',
+            path: '/home/dev/.orca/bots/ops-bot',
             branch: null,
-            hostId: 'runtime:rt-memoh-1'
+            hostId: 'runtime:rt-server-1'
           }
         ],
         truncated: false
@@ -727,7 +727,7 @@ test('share.syncActive immediately follows focused cloud server session, skips l
         agents: [
           {
             terminalId: null,
-            title: 'PaddleOCR MCP Tool Check',
+            title: 'Deploy Pipeline Check',
             agent: 'pi',
             state: 'working',
             stateStartedAt: 3000,
@@ -740,37 +740,37 @@ test('share.syncActive immediately follows focused cloud server session, skips l
 
   const worker = await mountWorker(main, { host })
 
-  // 1st sync: resolves runtime:rt-memoh-1 directly to env-memoh without ever querying local
+  // 1st sync: resolves runtime:rt-server-1 directly to env-server without ever querying local
   const first = await worker.request('share.syncActive', { followActive: true })
-  assert.equal(first.activeEnvironment, 'env-memoh')
+  assert.equal(first.activeEnvironment, 'env-server')
   assert.equal(first.autoSelectedEnvironment, true)
   assert.equal(first.activeSessionId, 'sess-paddle')
   assert.equal(first.transcript?.messages[1].text, 'Reply from sess-paddle')
   assert.equal(first.transcript?.limited, true)
   assert.equal(first.fromCache, false)
-  assert.deepEqual(listCalls, ['env-memoh'])
-  assert.deepEqual(readCalls, [{ sessionId: 'sess-paddle', environment: 'env-memoh' }])
+  assert.deepEqual(listCalls, ['env-server'])
+  assert.deepEqual(readCalls, [{ sessionId: 'sess-paddle', environment: 'env-server' }])
 
   // 2nd sync within TTL: hits worker memory cache with zero extra CLI spawns
   const second = await worker.request('share.syncActive', { followActive: true })
   assert.equal(second.fromCache, true)
   assert.equal(second.activeSessionId, 'sess-paddle')
-  assert.deepEqual(listCalls, ['env-memoh'])
-  assert.deepEqual(readCalls, [{ sessionId: 'sess-paddle', environment: 'env-memoh' }])
+  assert.deepEqual(listCalls, ['env-server'])
+  assert.deepEqual(readCalls, [{ sessionId: 'sess-paddle', environment: 'env-server' }])
 
   // workspace.changed event pushes share.activeChanged to open/kept panels
   main.__setDebounceMsForTests(0)
   await worker.emit('workspace.changed', {
     context: {
-      workspaceId: 'runtime:rt-memoh-1::folder:bot-obsidian',
+      workspaceId: 'runtime:rt-server-1::folder:bot-ops',
       branch: '',
-      displayName: 'Obsidian Keeper',
+      displayName: 'Ops Bot',
       terminals: []
     }
   })
   const push = worker.posts.find((p) => p.event === 'share.activeChanged')
   assert.equal(Boolean(push), true)
-  assert.equal((push?.payload as { environment?: string }).environment, 'env-memoh')
+  assert.equal((push?.payload as { environment?: string }).environment, 'env-server')
   assert.equal((push?.payload as { activeSessionId?: string }).activeSessionId, 'sess-paddle')
 
   assert.deepEqual(worker.refusals, [])
@@ -796,12 +796,12 @@ test('share.syncActive auto-selects paired cloud server on first-run Welcome scr
           lastUsedAt: 0
         },
         {
-          id: 'env-memoh',
-          name: 'Memoh',
+          id: 'env-server',
+          name: 'Server',
           kind: 'paired',
           platform: 'linux',
-          endpoint: 'wss://memoh.example.com',
-          runtimeId: 'rt-memoh-1',
+          endpoint: 'wss://server.example.com',
+          runtimeId: 'rt-server-1',
           lastUsedAt: 1798196000000
         }
       ]
@@ -812,13 +812,13 @@ test('share.syncActive auto-selects paired cloud server on first-run Welcome scr
         cliPath: '/mock/orca-ide',
         environment,
         sessions:
-          environment === 'env-memoh'
+          environment === 'env-server'
             ? [
                 {
                   id: 'sess-cloud-1',
                   title: 'Home Chat',
-                  workspace: 'Memoh Composer',
-                  bot: 'Memoh Composer',
+                  workspace: 'Server Composer',
+                  bot: 'Server Composer',
                   agent: 'pi',
                   kind: 'chat',
                   state: 'done',
@@ -849,8 +849,8 @@ test('share.syncActive auto-selects paired cloud server on first-run Welcome scr
 
   const worker = await mountWorker(main, { host })
   const res = await worker.request('share.syncActive', { followActive: true })
-  assert.deepEqual(listCalls, ['local', 'env-memoh'])
-  assert.equal(res.activeEnvironment, 'env-memoh')
+  assert.deepEqual(listCalls, ['local', 'env-server'])
+  assert.equal(res.activeEnvironment, 'env-server')
   assert.equal(res.autoSelectedEnvironment, true)
   assert.equal(res.activeSessionId, 'sess-cloud-1')
   assert.equal(res.transcript?.messages[0].text, 'Cloud welcome reply')
