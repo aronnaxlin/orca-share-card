@@ -4,16 +4,21 @@
 Pick part of an agent conversation, get a clean PNG card, copy it or save it. Works with local sessions and sessions on a paired Orca server.
 
 <p align="center">
-  <img src="docs/demos/card-post-dark-deep-sea.png" width="46%" alt="Dark card on Deep Sea backdrop" />
-  &nbsp;
-  <img src="docs/demos/card-chat-light-shallow.png" width="30%" alt="Light card on Shallow backdrop" />
-  &nbsp;
-  <img src="docs/demos/card-chat-dark-aurora.png" width="30%" alt="Dark card on Aurora backdrop" />
+  <img src="docs/demos/hero.png" alt="Three example cards showing a CSS fix, a database migration plan, and a Node.js tip" />
 </p>
 
 <p align="center">
-  <img src="docs/demos/sidebar.png" width="80%" alt="The Share Card sidebar in Orca" />
+  <a href="docs/demos/card-chat-light-shallow.png">Light chat</a> ·
+  <a href="docs/demos/card-post-dark-deep-sea.png">Dark post</a> ·
+  <a href="docs/demos/card-chat-dark-aurora.png">Aurora chat</a>
 </p>
+
+<details>
+  <summary>See the Orca sidebar in action</summary>
+  <p align="center">
+    <img src="docs/demos/sidebar.png" width="720" alt="Card preview on the left and conversation search with selected messages on the right" />
+  </p>
+</details>
 
 ## What you get
 
