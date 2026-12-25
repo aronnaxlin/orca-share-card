@@ -1,5 +1,7 @@
 // Resolves and invokes the Orca CLI (`orca-ide` / `orca`) safely from inside a trusted-worker.
 // Never uses a shell (`shell: false`), caps output at 8 MiB, and kills timed-out subprocess trees.
+// Hot-path optimization: omits `host list` and `worktree ps` (active workspace detection now uses
+// Orca's native Host API `workspace.readContext` / `workspace.list` / `agents.list`).
 import { Buffer } from 'node:buffer'
 import { spawn } from 'node:child_process'
 import { accessSync, constants, statSync } from 'node:fs'
@@ -160,6 +162,167 @@ export function buildEnvironmentCliArgs(environment: string, subcommandArgs: rea
   const normalized = normalizeEnvironmentSelector(environment)
   return ['--environment', normalized, ...subcommandArgs]
 }
+
+/**
+ * Maps an Orca Host API `workspace.list` `hostId` (`local`, `ssh:...`, `runtime:<id>`)
+ * to the corresponding `--environment` selector (`local` or paired server id).
+ */
+export function resolveEnvironmentFromHostId(
+  hostId: string | null | undefined,
+  environments: readonly ShareEnvironmentOption[]
+): { environment: string | null; matchedKnown: boolean } {
+  const raw = typeof hostId === 'string' ? hostId.trim() : ''
+  if (!raw) return { environment: null, matchedKnown: false }
+  if (raw === 'local' || raw.startsWith('ssh:')) {
+    return { environment: 'local', matchedKnown: true }
+  }
+  const matchesEnv = (e: ShareEnvironmentOption, key: string): boolean =>
+    e.id === key ||
+    e.runtimeId === key ||
+    e.installationId === key ||
+    e.pairedDeviceId === key ||
+    e.name === key
+
+  if (raw.startsWith('runtime:')) {
+    const key = raw.slice('runtime:'.length).trim()
+    if (!key) return { environment: null, matchedKnown: false }
+    const paired = environments.filter((e) => e.kind === 'paired')
+    const hit = paired.find((e) => matchesEnv(e, key))
+    if (hit) return { environment: hit.id, matchedKnown: true }
+    if (paired.length === 1) {
+      return { environment: paired[0].id, matchedKnown: true }
+    }
+    return { environment: key, matchedKnown: false }
+  }
+  // Bare environment id or name fallback
+  const direct = environments.find((e) => matchesEnv(e, raw))
+  if (direct) return { environment: direct.id, matchedKnown: true }
+  return { environment: null, matchedKnown: false }
+}
+
+function stripSessionPrefix(raw: string): string {
+  const trimmed = raw.trim()
+  return trimmed.startsWith('orca_session_id:') ? trimmed.slice('orca_session_id:'.length) : trimmed
+}
+
+function normalizeWorktreeId(raw: string): string {
+  const trimmed = raw.trim()
+  // Strip optional host/runtime wrapper prefix like `runtime:<id>::folder:...` or `runtime:<id>::<repo>::<path>`
+  return trimmed.replace(/^runtime:[^:]+::/, '')
+}
+
+function cleanStr(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  return trimmed.length > 0 ? trimmed : null
+}
+
+/**
+ * Resolves a human-distinguishable conversation title from Orca's `worktree ps` + `agent list` fields.
+ * For Bot workspaces (e.g. "Obsidian Keeper"), distinguishes "Home Chat" vs topic chats like
+ * "PaddleOCR MCP Tool Check" instead of collapsing every session to the Bot name.
+ */
+export function resolveSessionTitle(input: {
+  activityTitle?: string | null
+  taskTitle?: string | null
+  displayName?: string | null
+  conversationName?: string | null
+  fallbackTitle?: string | null
+  workspace?: string | null
+  bot?: string | null
+}): string {
+  const workspace = cleanStr(input.workspace)
+  const bot = cleanStr(input.bot)
+  const activityTitle = cleanStr(input.activityTitle)
+  const taskTitle = cleanStr(input.taskTitle)
+  const displayName = cleanStr(input.displayName)
+  const conversationName = cleanStr(input.conversationName)
+  const fallbackTitle = cleanStr(input.fallbackTitle)
+
+  if (activityTitle) {
+    if (bot && activityTitle.toLowerCase() === 'home') {
+      return 'Home Chat'
+    }
+    if (!workspace || activityTitle !== workspace) {
+      return activityTitle
+    }
+  }
+  if (taskTitle && (!workspace || taskTitle !== workspace)) {
+    return taskTitle
+  }
+  if (displayName && (!workspace || displayName !== workspace)) {
+    return displayName
+  }
+  if (conversationName && (!workspace || conversationName !== workspace)) {
+    return conversationName
+  }
+  if (fallbackTitle && (!workspace || fallbackTitle !== workspace)) {
+    return fallbackTitle
+  }
+  if (activityTitle) return activityTitle
+  return conversationName || fallbackTitle || workspace || 'Untitled session'
+}
+
+export interface SessionMatchTarget {
+  sessionIds?: readonly string[]
+  worktreeId?: string | null
+  displayName?: string | null
+  path?: string | null
+  /** Legacy alias kept for compatibility */
+  id?: string | null
+  activeAgentSessionId?: string | null
+}
+
+/**
+ * Selects the best matching session from an `updatedAt`-descending list for a focused workspace.
+ * Priority: exact `sessionId` -> `worktreeId` -> `workspace` displayName -> `path` suffix.
+ */
+export function pickBestSessionId(
+  sessions: readonly ShareSessionSummary[],
+  target: SessionMatchTarget | null
+): string | null {
+  if (!target || sessions.length === 0) return null
+
+  const candidateIds: string[] = []
+  if (target.activeAgentSessionId) candidateIds.push(stripSessionPrefix(target.activeAgentSessionId))
+  if (Array.isArray(target.sessionIds)) {
+    for (const raw of target.sessionIds) {
+      if (typeof raw === 'string' && raw.trim()) candidateIds.push(stripSessionPrefix(raw))
+    }
+  }
+  for (const cid of candidateIds) {
+    const hit = sessions.find((s) => stripSessionPrefix(s.id) === cid)
+    if (hit) return hit.id
+  }
+
+  const wtId = (target.worktreeId ?? target.id ?? '').trim()
+  if (wtId) {
+    const normTarget = normalizeWorktreeId(wtId)
+    const byId = sessions.find((s) => {
+      if (!s.worktreeId) return false
+      if (s.worktreeId === wtId) return true
+      return normalizeWorktreeId(s.worktreeId) === normTarget
+    })
+    if (byId) return byId.id
+  }
+
+  const name = (target.displayName ?? '').trim()
+  if (name) {
+    const byName = sessions.find((s) => s.workspace && s.workspace === name)
+    if (byName) return byName.id
+  }
+
+  const targetPath = (target.path ?? '').trim()
+  if (targetPath) {
+    const suffix = `::${targetPath}`
+    const byPath = sessions.find((s) => s.worktreeId && s.worktreeId.endsWith(suffix))
+    if (byPath) return byPath.id
+  }
+
+  return null
+}
+
+export const pickActiveSessionId = pickBestSessionId
 
 function buildCliEnv(): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...process.env }
@@ -352,71 +515,6 @@ export function capTranscriptMessages(
   return { messages: kept, limited }
 }
 
-interface ActiveWorktreeInfo {
-  id: string | null
-  displayName: string | null
-  activeAgentSessionId: string | null
-}
-
-async function queryActiveWorktree(
-  cliPath: string,
-  environment: string,
-  timeoutMs = 5_000
-): Promise<ActiveWorktreeInfo | null> {
-  // Use `worktree ps --json` instead of `worktree show --worktree active`, because `active`
-  // resolves the subprocess cwd rather than the Orca Desktop UI's focused workspace.
-  const res = await runCliJson(
-    cliPath,
-    buildEnvironmentCliArgs(environment, ['worktree', 'ps', '--json']),
-    timeoutMs
-  )
-  if (!res.ok) return null
-  const worktrees = (res.result as { worktrees?: Record<string, unknown>[] } | null)?.worktrees
-  if (!Array.isArray(worktrees) || worktrees.length === 0) return null
-  const active = worktrees
-    .filter((w) => w && w.isActive === true)
-    .sort((a, b) => {
-      const la = typeof a.lastActivityAt === 'number' ? a.lastActivityAt : 0
-      const lb = typeof b.lastActivityAt === 'number' ? b.lastActivityAt : 0
-      return lb - la
-    })[0]
-  if (!active) return null
-  const id = typeof active.worktreeId === 'string' && active.worktreeId.trim() ? active.worktreeId.trim() : null
-  const displayName =
-    typeof active.displayName === 'string' && active.displayName.trim() ? active.displayName.trim() : null
-  const agents = Array.isArray(active.agents) ? (active.agents as Record<string, unknown>[]) : []
-  const firstAgentId =
-    agents[0] && typeof agents[0].orcaSessionId === 'string' && agents[0].orcaSessionId.trim()
-      ? agents[0].orcaSessionId.trim()
-      : null
-  if (!id && !displayName && !firstAgentId) return null
-  return { id, displayName, activeAgentSessionId: firstAgentId }
-}
-
-export function pickActiveSessionId(
-  sessions: readonly ShareSessionSummary[],
-  activeWorktree: {
-    id?: string | null
-    displayName?: string | null
-    activeAgentSessionId?: string | null
-  } | null
-): string | null {
-  if (!activeWorktree || sessions.length === 0) return null
-  if (activeWorktree.activeAgentSessionId) {
-    const bySession = sessions.find((s) => s.id === activeWorktree.activeAgentSessionId)
-    if (bySession) return bySession.id
-  }
-  if (activeWorktree.id) {
-    const byId = sessions.find((s) => s.worktreeId && s.worktreeId === activeWorktree.id)
-    if (byId) return byId.id
-  }
-  if (activeWorktree.displayName) {
-    const byName = sessions.find((s) => s.workspace && s.workspace === activeWorktree.displayName)
-    if (byName) return byName.id
-  }
-  return null
-}
-
 export function createOrcaCliAdapter(): OrcaCliAdapter {
   return {
     cliPath(): string | null {
@@ -424,37 +522,32 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
     },
 
     async listEnvironments() {
-      const localNameDefault = safeHostname()
+      const localName = safeHostname()
       const localPlatform = process.platform
       const cliPath = resolveOrcaCliPath()
+      const localEntry: ShareEnvironmentOption = {
+        id: 'local',
+        name: localName,
+        kind: 'local',
+        platform: localPlatform,
+        endpoint: null,
+        runtimeId: null,
+        lastUsedAt: 0
+      }
+
       if (!cliPath) {
         return {
-          environments: [
-            {
-              id: 'local',
-              name: localNameDefault,
-              kind: 'local',
-              platform: localPlatform,
-              endpoint: null,
-              lastUsedAt: 0
-            }
-          ],
-          localMachine: { name: localNameDefault, platform: localPlatform },
+          environments: [localEntry],
+          localMachine: { name: localName, platform: localPlatform },
           detectedEnvironment: 'local',
           cliPath: null,
           error: 'Could not locate orca-ide CLI binary'
         }
       }
 
-      // NOTE: Never pass --environment to `environment list` — it always reads the local pairing store.
-      const [envRes, hostRes] = await Promise.all([
-        runCliJson(cliPath, ['environment', 'list', '--json'], 10_000),
-        runCliJson(cliPath, ['host', 'list', '--json'], 8_000)
-      ])
-
-      let localName = localNameDefault
-      let detectedPlatform: string = localPlatform
-      const pairedById = new Map<string, ShareEnvironmentOption>()
+      // Single fast CLI call (~95ms local); never pass --environment to `environment list`.
+      const envRes = await runCliJson(cliPath, ['environment', 'list', '--json'], 10_000)
+      const pairedList: ShareEnvironmentOption[] = []
 
       if (envRes.ok) {
         const rawEnvs = (envRes.result as { environments?: Record<string, unknown>[] } | null)?.environments
@@ -463,79 +556,36 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
             const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : ''
             const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : id
             if (!id && !name) continue
-            const key = id || name
             const lastUsed =
               typeof item.lastUsedAt === 'number'
                 ? item.lastUsedAt
                 : typeof item.updatedAt === 'number'
                   ? item.updatedAt
                   : 0
-            pairedById.set(key, {
-              id: key,
+            pairedList.push({
+              id: id || name,
               name,
               kind: 'paired',
               platform: typeof item.hostPlatform === 'string' ? item.hostPlatform : null,
               endpoint: extractPreferredEndpoint(item),
+              runtimeId: cleanStr(item.runtimeId),
+              installationId: cleanStr(item.installationId),
+              pairedDeviceId: cleanStr(item.pairedDeviceId),
               lastUsedAt: lastUsed
             })
           }
         }
       }
 
-      if (hostRes.ok) {
-        const rawHosts = (hostRes.result as { hosts?: Record<string, unknown>[] } | null)?.hosts
-        if (Array.isArray(rawHosts)) {
-          for (const host of rawHosts) {
-            if (host.kind === 'local') {
-              if (typeof host.machineName === 'string' && host.machineName.trim()) {
-                localName = host.machineName.trim()
-              }
-              if (typeof host.platform === 'string' && host.platform.trim()) {
-                detectedPlatform = host.platform.trim()
-              }
-              continue
-            }
-            if (host.kind === 'environment') {
-              const id = typeof host.id === 'string' && host.id.trim() ? host.id.trim() : ''
-              const name = typeof host.name === 'string' && host.name.trim() ? host.name.trim() : id
-              if (!id && !name) continue
-              const key = id || name
-              if (!pairedById.has(key)) {
-                pairedById.set(key, {
-                  id: key,
-                  name,
-                  kind: 'paired',
-                  platform: typeof host.platform === 'string' ? host.platform : null,
-                  endpoint: null,
-                  lastUsedAt: 0
-                })
-              }
-            }
-          }
-        }
-      }
-
+      pairedList.sort((a, b) => b.lastUsedAt - a.lastUsedAt)
       const detectedEnvironment = process.env.ORCA_ENVIRONMENT?.trim() || 'local'
 
-      const pairedList = Array.from(pairedById.values()).sort((a, b) => b.lastUsedAt - a.lastUsedAt)
-      const environments: ShareEnvironmentOption[] = [
-        {
-          id: 'local',
-          name: localName,
-          kind: 'local',
-          platform: detectedPlatform,
-          endpoint: null,
-          lastUsedAt: 0
-        },
-        ...pairedList
-      ]
-
       return {
-        environments,
-        localMachine: { name: localName, platform: detectedPlatform },
+        environments: [localEntry, ...pairedList],
+        localMachine: { name: localName, platform: localPlatform },
         detectedEnvironment,
         cliPath,
-        ...(envRes.ok || hostRes.ok ? {} : { error: envRes.error || hostRes.error })
+        ...(envRes.ok ? {} : { error: envRes.error })
       }
     },
 
@@ -546,16 +596,85 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         return {
           sessions: [],
           environment: env,
+          activeWorktreeId: null,
+          activeSessionId: null,
           cliPath: null,
           error: 'Could not locate orca-ide CLI binary'
         }
       }
       const timeoutMs = env === 'local' ? DEFAULT_TIMEOUT_MS : REMOTE_LIST_TIMEOUT_MS
-      const [res, activeWt] = await Promise.all([
+      // Run `agent list` and `worktree ps` in parallel (same wall-clock RTT):
+      // `agent list` is the complete session inventory; `worktree ps` enriches per-topic titles
+      // (e.g. Bot "Home Chat" vs "PaddleOCR MCP Tool Check") and `isActive` fallback.
+      const [res, psRes] = await Promise.all([
         runCliJson(cliPath, buildEnvironmentCliArgs(env, ['agent', 'list', '--json']), timeoutMs),
-        queryActiveWorktree(cliPath, env, 5_000)
+        runCliJson(
+          cliPath,
+          buildEnvironmentCliArgs(env, ['worktree', 'ps', '--limit', '100', '--json']),
+          timeoutMs
+        ).catch(() => ({ ok: false as const }))
       ])
-      if (!res.ok) {
+
+      interface PsAgentMeta {
+        activityTitle: string | null
+        taskTitle: string | null
+        displayName: string | null
+        conversationName: string | null
+        bot: string | null
+        workspace: string | null
+        worktreeId: string | null
+        agent: string | null
+        kind: 'chat' | 'terminal'
+        state: string | null
+        updatedAt: number
+        preview: string
+      }
+
+      const psBySessionId = new Map<string, PsAgentMeta>()
+      let activeWorktreeId: string | null = null
+      let activeDisplayName: string | null = null
+      let activePath: string | null = null
+
+      if (psRes.ok) {
+        const worktrees = (psRes.result as { worktrees?: Record<string, unknown>[] } | null)?.worktrees
+        if (Array.isArray(worktrees)) {
+          for (const wt of worktrees) {
+            const wtId = cleanStr(wt.worktreeId)
+            const wtDisplay = cleanStr(wt.displayName)
+            const wtBot = cleanStr(wt.bot)
+            if (wt.isActive === true && wtId) {
+              activeWorktreeId = wtId
+              activeDisplayName = wtDisplay
+              activePath = cleanStr(wt.path)
+            }
+            const wtAgents = Array.isArray(wt.agents) ? (wt.agents as Record<string, unknown>[]) : []
+            for (const ag of wtAgents) {
+              const sid = cleanStr(ag.orcaSessionId)
+              if (!sid) continue
+              const activity = (ag.activity && typeof ag.activity === 'object'
+                ? (ag.activity as Record<string, unknown>)
+                : null)
+              const paneKey = cleanStr(ag.paneKey) || ''
+              psBySessionId.set(sid, {
+                activityTitle: cleanStr(activity?.title),
+                taskTitle: cleanStr(ag.taskTitle),
+                displayName: cleanStr(ag.displayName),
+                conversationName: cleanStr(ag.conversationName),
+                bot: wtBot,
+                workspace: wtDisplay,
+                worktreeId: wtId,
+                agent: cleanStr(ag.agentType),
+                kind: paneKey.startsWith('structured-agent-session-') ? 'chat' : 'terminal',
+                state: cleanStr(ag.state),
+                updatedAt: typeof ag.updatedAt === 'number' ? ag.updatedAt : 0,
+                preview: stripPreview(ag.lastAssistantMessage)
+              })
+            }
+          }
+        }
+      }
+
+      if (!res.ok && psBySessionId.size === 0) {
         return {
           sessions: [],
           environment: env,
@@ -566,30 +685,81 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
           ...(res.errorCode ? { errorCode: res.errorCode } : {})
         }
       }
-      const rawAgents = (res.result as { agents?: Record<string, unknown>[] } | null)?.agents
+
+      const rawAgents = res.ok
+        ? (res.result as { agents?: Record<string, unknown>[] } | null)?.agents
+        : undefined
       const list = Array.isArray(rawAgents) ? rawAgents : []
       const sessions: ShareSessionSummary[] = []
+      const seenIds = new Set<string>()
+
       for (const item of list) {
-        const id = typeof item.orcaSessionId === 'string' ? item.orcaSessionId : ''
+        const id = cleanStr(item.orcaSessionId)
         if (!id) continue
+        seenIds.add(id)
+        const psMeta = psBySessionId.get(id)
+        const workspace = cleanStr(item.workspace) || psMeta?.workspace || null
+        const bot = psMeta?.bot ?? null
+        const title = resolveSessionTitle({
+          activityTitle: psMeta?.activityTitle,
+          taskTitle: psMeta?.taskTitle,
+          displayName: psMeta?.displayName,
+          conversationName: psMeta?.conversationName,
+          fallbackTitle: cleanStr(item.title),
+          workspace,
+          bot
+        })
         sessions.push({
           id,
-          title: typeof item.title === 'string' && item.title.trim() ? item.title.trim() : 'Untitled session',
-          workspace: typeof item.workspace === 'string' && item.workspace.trim() ? item.workspace.trim() : null,
-          worktreeId: typeof item.worktreeId === 'string' && item.worktreeId.trim() ? item.worktreeId.trim() : null,
-          agent: typeof item.agent === 'string' && item.agent.trim() ? item.agent.trim() : 'agent',
+          title,
+          workspace,
+          worktreeId: cleanStr(item.worktreeId) || psMeta?.worktreeId || null,
+          bot,
+          agent: cleanStr(item.agent) || psMeta?.agent || 'agent',
           kind: item.kind === 'chat' ? 'chat' : 'terminal',
-          state: typeof item.state === 'string' ? item.state : 'unknown',
-          updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : 0,
-          preview: stripPreview(item.lastAssistantMessage)
+          state: cleanStr(item.state) || psMeta?.state || 'unknown',
+          updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : psMeta?.updatedAt || 0,
+          preview: stripPreview(item.lastAssistantMessage) || psMeta?.preview || ''
         })
       }
+
+      // Include any extra sessions reported by `worktree ps` if `agent list` failed or omitted them
+      for (const [id, psMeta] of psBySessionId.entries()) {
+        if (seenIds.has(id)) continue
+        const title = resolveSessionTitle({
+          activityTitle: psMeta.activityTitle,
+          taskTitle: psMeta.taskTitle,
+          displayName: psMeta.displayName,
+          conversationName: psMeta.conversationName,
+          workspace: psMeta.workspace,
+          bot: psMeta.bot
+        })
+        sessions.push({
+          id,
+          title,
+          workspace: psMeta.workspace,
+          worktreeId: psMeta.worktreeId,
+          bot: psMeta.bot,
+          agent: psMeta.agent || 'agent',
+          kind: psMeta.kind,
+          state: psMeta.state || 'unknown',
+          updatedAt: psMeta.updatedAt,
+          preview: psMeta.preview
+        })
+      }
+
       sessions.sort((a, b) => b.updatedAt - a.updatedAt)
-      const activeSessionId = pickActiveSessionId(sessions, activeWt)
+      const activeSessionId = activeWorktreeId
+        ? pickBestSessionId(sessions, {
+            worktreeId: activeWorktreeId,
+            displayName: activeDisplayName,
+            path: activePath
+          })
+        : null
       return {
         sessions,
         environment: env,
-        activeWorktreeId: activeWt?.id ?? null,
+        activeWorktreeId,
         activeSessionId,
         cliPath
       }

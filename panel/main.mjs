@@ -1,5 +1,10 @@
 // Entry point for the Share Card HTML panel (`sandboxed-ui` frame inside a `trusted-worker` plugin).
-// Preview-first layout: compact toolbar (<=104px) -> hero preview stage -> collapsed Options + Copy / Save As.
+// v0.2.0:
+// - Single-round-trip `share.syncActive` + real-time `workspace.changed` / `share.activeChanged`
+//   push following both local and paired cloud-server workspaces (`runtime:<id>`).
+// - Full-height Turn Picker sheet with search, grouped Q&A Exchange cards, 1-click Share,
+//   Newest/Oldest sort, Picked filter, and Paste mode for messages older than CLI's 100-entry cap.
+// - Distinct session naming (e.g. `Obsidian Keeper / Home Chat` vs `Obsidian Keeper / PaddleOCR MCP Tool Check`).
 import {
   BACKDROP_META,
   CHAT_SHARE_BACKDROPS,
@@ -40,7 +45,7 @@ let lastSavedNote = ''
 let detectedUsername = ''
 let customUserLabel = ''
 let optionsOpen = false
-let openPopover = null // null | 'turns' | 'mat' | 'backdrop' | 'custom-env'
+let openPopover = null // null | 'mat' | 'backdrop' | 'custom-env'
 
 let environments = []
 let activeEnvironment = 'local'
@@ -51,13 +56,37 @@ let activeTranscript = {
   title: MOCK_CARD.title,
   agent: MOCK_CARD.agent || 'antigravity',
   messages: MOCK_CARD.messages.map((m) => ({ ...m })),
-  meta: MOCK_CARD.meta
+  meta: MOCK_CARD.meta,
+  limited: false,
+  toolCount: 0
 }
 let selectedIds = new Set(activeTranscript.messages.map((m) => m.id))
-let hasAutoLoaded = false
-let userManuallyPickedSession = false
+let cardSourceMode = 'session' // 'session' | 'paste'
+
+// Active-session follow state
+let autoFollow = true
 let lastFollowCheckAt = 0
+let workspaceSyncTimer = null
+let syncGeneration = 0
+
+// Full-height Turn Picker sheet state
+let pickerOpen = false
+let pickerTab = 'session' // 'session' | 'paste'
+let pickerQuery = ''
+let pickerSortNewest = true
+let pickerOnlyPicked = false
+let expandedTurnIds = new Set()
 let lastToggledIndex = -1
+
+// Paste mode state (for older messages beyond CLI 100-entry limit)
+let pasteNextId = 3
+let pasteAgent = 'antigravity'
+let pasteTurns = [
+  { id: 'paste-1', role: 'user', text: '' },
+  { id: 'paste-2', role: 'assistant', text: '' }
+]
+let lastFocusedPasteId = 'paste-2'
+let pastedCardTitle = ''
 
 const toolbarEl = document.getElementById('panel-toolbar')
 const envSelectEl = document.getElementById('env-select')
@@ -66,6 +95,8 @@ const refreshSessionsBtn = document.getElementById('refresh-sessions-btn')
 
 const turnPopoverBtn = document.getElementById('turn-popover-btn')
 const turnCountLabelEl = document.getElementById('turn-count-label')
+const followToggleBtn = document.getElementById('follow-toggle-btn')
+const followToggleLabelEl = document.getElementById('follow-toggle-label')
 const pickLast2Btn = document.getElementById('pick-last2-btn')
 const pickLast4Btn = document.getElementById('pick-last4-btn')
 const pickAllBtn = document.getElementById('pick-all-btn')
@@ -84,13 +115,31 @@ const swatchesEl = document.getElementById('backdrop-swatches')
 const customEnvPopoverEl = document.getElementById('custom-env-popover')
 const customEnvInputEl = document.getElementById('custom-env-input')
 const applyCustomEnvBtn = document.getElementById('apply-custom-env-btn')
-const turnsPopoverEl = document.getElementById('turns-popover')
-const turnListEl = document.getElementById('turn-list')
 const matPopoverEl = document.getElementById('mat-popover')
 const backdropPopoverEl = document.getElementById('backdrop-popover')
 
 const stageEl = document.getElementById('preview-stage')
 const scalerEl = document.getElementById('preview-scaler')
+
+// Full-height Turn Picker Sheet elements
+const pickerSheetEl = document.getElementById('turn-picker-sheet')
+const pickerTabSessionLabelEl = document.getElementById('picker-tab-session-label')
+const pickerDoneBtn = document.getElementById('picker-done-btn')
+const pickerSessionPaneEl = document.getElementById('picker-session-pane')
+const pickerPastePaneEl = document.getElementById('picker-paste-pane')
+const turnSearchInputEl = document.getElementById('turn-search-input')
+const turnSearchClearBtn = document.getElementById('turn-search-clear-btn')
+const pickerSortBtn = document.getElementById('picker-sort-btn')
+const pickerPickedBtn = document.getElementById('picker-picked-btn')
+const pickerClearBtn = document.getElementById('picker-clear-btn')
+const pickerMatchMetaEl = document.getElementById('picker-match-meta')
+const turnExchangeListEl = document.getElementById('turn-exchange-list')
+
+const pasteAgentSelectEl = document.getElementById('paste-agent-select')
+const pasteClipboardBtn = document.getElementById('paste-clipboard-btn')
+const pasteTurnsListEl = document.getElementById('paste-turns-list')
+const pasteAddTurnBtn = document.getElementById('paste-add-turn-btn')
+const pasteApplyBtn = document.getElementById('paste-apply-btn')
 
 const optionsToggleBtn = document.getElementById('options-toggle-btn')
 const optionsDrawerEl = document.getElementById('options-drawer')
@@ -105,7 +154,6 @@ const saveAsBtn = document.getElementById('save-as-btn')
 const statusEl = document.getElementById('status')
 
 const POPOVER_MAP = {
-  turns: { panel: turnsPopoverEl, trigger: turnPopoverBtn },
   mat: { panel: matPopoverEl, trigger: matPopoverBtn },
   backdrop: { panel: backdropPopoverEl, trigger: backdropPopoverBtn },
   'custom-env': { panel: customEnvPopoverEl, trigger: null }
@@ -127,6 +175,49 @@ function setOpenPopover(name) {
 
 function togglePopover(name) {
   setOpenPopover(openPopover === name ? null : name)
+}
+
+function setPickerOpen(next, tab) {
+  pickerOpen = Boolean(next)
+  if (pickerOpen) {
+    setOpenPopover(null)
+    if (tab === 'session' || tab === 'paste') {
+      pickerTab = tab
+    } else if (cardSourceMode === 'paste') {
+      pickerTab = 'paste'
+    } else {
+      pickerTab = 'session'
+    }
+  }
+  pickerSheetEl.hidden = !pickerOpen
+  turnPopoverBtn.setAttribute('aria-expanded', String(pickerOpen))
+  renderPickerTabs()
+  if (pickerOpen) {
+    if (pickerTab === 'session') renderExchangeList()
+    else renderPasteTurns()
+  } else {
+    fitPreview()
+  }
+}
+
+function setPickerTab(tab) {
+  pickerTab = tab === 'paste' ? 'paste' : 'session'
+  renderPickerTabs()
+  if (pickerTab === 'session') {
+    renderExchangeList()
+  } else {
+    renderPasteTurns()
+  }
+}
+
+function setAutoFollow(next) {
+  autoFollow = Boolean(next)
+  followToggleBtn.classList.toggle('active', autoFollow)
+  followToggleBtn.setAttribute('aria-pressed', String(autoFollow))
+  followToggleLabelEl.textContent = autoFollow ? 'Auto' : 'Follow'
+  followToggleBtn.title = autoFollow
+    ? 'Following active Orca workspace (click to pause)'
+    : 'Paused on manual selection — click to follow active Orca workspace'
 }
 
 function setOptionsOpen(next) {
@@ -153,7 +244,26 @@ function resolveUserLabel() {
   return 'User'
 }
 
+function nonEmptyPasteMessages() {
+  return pasteTurns
+    .filter((t) => t.text.trim().length > 0)
+    .map((t) => ({ id: t.id, role: t.role, text: t.text.trim() }))
+}
+
 function activeCardData() {
+  if (cardSourceMode === 'paste') {
+    const msgs = nonEmptyPasteMessages()
+    const envLabel = resolveActiveEnvironmentLabel()
+    return buildCardData({
+      title: pastedCardTitle,
+      messages: msgs,
+      meta: {
+        name: `Orca · ${formatAgentName(pasteAgent)}`,
+        params: [activeEnvironment === 'local' ? '' : envLabel, 'Pasted', `${msgs.length} msgs`].filter(Boolean),
+        date: new Date().toISOString().slice(0, 10)
+      }
+    })
+  }
   const chosen = activeTranscript.messages.filter((m) => selectedIds.has(m.id))
   return buildCardData({
     title: activeTranscript.title,
@@ -338,7 +448,10 @@ function buildCardDom(cardData) {
     const empty = document.createElement('p')
     empty.className = 'sc-paragraph'
     empty.style.color = 'var(--sc-muted)'
-    empty.textContent = 'Select at least one message turn to preview.'
+    empty.textContent =
+      cardSourceMode === 'paste'
+        ? 'Paste at least one message in the Paste tab to preview.'
+        : 'Select at least one message turn to preview.'
     body.appendChild(empty)
   } else {
     cardData.messages.forEach((msg, index) => {
@@ -409,21 +522,369 @@ function fitPreview() {
   }
 }
 
-function selectExchangeAround(idx) {
-  const msgs = activeTranscript.messages
-  const target = msgs[idx]
-  if (!target) return
-  const next = new Set([target.id])
-  if (target.role === 'assistant' && idx > 0 && msgs[idx - 1].role === 'user') {
-    next.add(msgs[idx - 1].id)
-  } else if (target.role === 'user' && idx + 1 < msgs.length && msgs[idx + 1].role === 'assistant') {
-    next.add(msgs[idx + 1].id)
+// --- Full-Height Turn Picker Helpers ---
+
+function stripMarkdownForPreview(text) {
+  return String(text || '')
+    .replace(/```[a-zA-Z0-9_-]*\n?/g, ' ')
+    .replace(/```/g, ' ')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/^>\s?/gm, '')
+    .replace(/(\*\*|__)(.*?)\1/g, '$2')
+    .replace(/(\*|_)(.*?)\1/g, '$2')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\r?\n+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function groupMessagesIntoExchanges(messages) {
+  const exchanges = []
+  let current = null
+  messages.forEach((msg, idx) => {
+    if (msg.role === 'user') {
+      current = { exchangeNumber: exchanges.length + 1, items: [{ msg, idx }] }
+      exchanges.push(current)
+    } else if (current && current.items[0].msg.role === 'user') {
+      current.items.push({ msg, idx })
+    } else {
+      current = { exchangeNumber: exchanges.length + 1, items: [{ msg, idx }] }
+      exchanges.push(current)
+    }
+  })
+  return exchanges
+}
+
+function appendHighlightedText(container, text, query) {
+  const cleanQuery = query.trim()
+  if (!cleanQuery) {
+    container.textContent = text
+    return
   }
-  selectedIds = next
-  lastToggledIndex = idx
-  setOpenPopover(null)
-  render()
-  setStatus(next.size > 1 ? 'Selected 1 exchange' : 'Selected 1 message')
+  const lowerText = text.toLowerCase()
+  const lowerQuery = cleanQuery.toLowerCase()
+  let cursor = 0
+  let pos = lowerText.indexOf(lowerQuery, cursor)
+  while (pos !== -1) {
+    if (pos > cursor) {
+      container.appendChild(document.createTextNode(text.slice(cursor, pos)))
+    }
+    const mark = document.createElement('mark')
+    mark.className = 'search-hit'
+    mark.textContent = text.slice(pos, pos + cleanQuery.length)
+    container.appendChild(mark)
+    cursor = pos + cleanQuery.length
+    pos = lowerText.indexOf(lowerQuery, cursor)
+  }
+  if (cursor < text.length) {
+    container.appendChild(document.createTextNode(text.slice(cursor)))
+  }
+}
+
+function renderPickerTabs() {
+  const total = activeTranscript.messages.length
+  pickerTabSessionLabelEl.textContent = `Session (${total})`
+  document.querySelectorAll('[data-picker-tab]').forEach((el) => {
+    const active = el.getAttribute('data-picker-tab') === pickerTab
+    el.classList.toggle('active', active)
+    el.setAttribute('aria-selected', String(active))
+  })
+  pickerSessionPaneEl.hidden = pickerTab !== 'session'
+  pickerPastePaneEl.hidden = pickerTab !== 'paste'
+}
+
+function renderExchangeList() {
+  const msgs = activeTranscript.messages
+  const allExchanges = groupMessagesIntoExchanges(msgs)
+  const query = pickerQuery.trim()
+  const lowerQ = query.toLowerCase()
+  const userName = resolveUserLabel()
+  const agentName = formatAgentName(activeTranscript.agent)
+
+  if (document.activeElement !== turnSearchInputEl && turnSearchInputEl.value !== pickerQuery) {
+    turnSearchInputEl.value = pickerQuery
+  }
+  turnSearchClearBtn.hidden = pickerQuery.length === 0
+  pickerSortBtn.textContent = pickerSortNewest ? 'Newest' : 'Oldest'
+  pickerSortBtn.classList.toggle('active', !pickerSortNewest)
+
+  const pickedCount = msgs.filter((m) => selectedIds.has(m.id)).length
+  pickerPickedBtn.textContent = pickedCount > 0 ? `Picked (${pickedCount})` : 'Picked'
+  pickerPickedBtn.classList.toggle('active', pickerOnlyPicked)
+  pickerPickedBtn.setAttribute('aria-pressed', String(pickerOnlyPicked))
+
+  let visible = allExchanges.filter((ex) => {
+    if (pickerOnlyPicked && !ex.items.some(({ msg }) => selectedIds.has(msg.id))) {
+      return false
+    }
+    if (!lowerQ) return true
+    return ex.items.some(({ msg }) => {
+      const plain = stripMarkdownForPreview(msg.text).toLowerCase()
+      return plain.includes(lowerQ) || msg.text.toLowerCase().includes(lowerQ)
+    })
+  })
+
+  if (pickerSortNewest) {
+    visible = [...visible].reverse()
+  }
+
+  if (query) {
+    pickerMatchMetaEl.textContent = `${visible.length} match${visible.length === 1 ? '' : 'es'}`
+  } else {
+    pickerMatchMetaEl.textContent = `${visible.length} exchange${visible.length === 1 ? '' : 's'}`
+  }
+
+  const prevScrollTop = turnExchangeListEl.scrollTop
+  turnExchangeListEl.replaceChildren()
+
+  const createLimitedBanner = () => {
+    const banner = document.createElement('div')
+    banner.className = 'limited-banner'
+    const text = document.createElement('div')
+    text.className = 'limited-banner-text'
+    text.textContent =
+      'Orca CLI loads up to the latest 100 entries. Need an older message? Copy it in Orca chat and paste it here.'
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = 'btn btn-secondary limited-banner-btn'
+    btn.textContent = 'Paste older message →'
+    btn.addEventListener('click', () => setPickerTab('paste'))
+    banner.append(text, btn)
+    return banner
+  }
+
+  if (activeTranscript.limited && !pickerSortNewest) {
+    turnExchangeListEl.appendChild(createLimitedBanner())
+  }
+
+  if (visible.length === 0) {
+    const empty = document.createElement('div')
+    empty.className = 'exchange-empty'
+    if (query) {
+      empty.textContent = `No messages matching "${query}".`
+    } else if (pickerOnlyPicked) {
+      empty.textContent = 'No turns picked yet.'
+    } else {
+      empty.textContent = 'No messages in this session.'
+    }
+    turnExchangeListEl.appendChild(empty)
+  }
+
+  for (const ex of visible) {
+    const anySelected = ex.items.some(({ msg }) => selectedIds.has(msg.id))
+    const card = document.createElement('div')
+    card.className = 'exchange-card' + (anySelected ? ' selected' : '')
+
+    const head = document.createElement('div')
+    head.className = 'exchange-head'
+
+    const headLeft = document.createElement('div')
+    headLeft.className = 'exchange-head-left'
+    const idxBadge = document.createElement('span')
+    idxBadge.className = 'exchange-index'
+    idxBadge.textContent = `#${ex.exchangeNumber}`
+
+    const hasUser = ex.items.some(({ msg }) => msg.role === 'user')
+    const hasAsst = ex.items.some(({ msg }) => msg.role === 'assistant')
+    const speakers = document.createElement('span')
+    speakers.className = 'exchange-speakers'
+    speakers.textContent =
+      hasUser && hasAsst ? `${userName} → ${agentName}` : hasUser ? userName : agentName
+    headLeft.append(idxBadge, speakers)
+
+    const shareBtn = document.createElement('button')
+    shareBtn.type = 'button'
+    shareBtn.className = 'exchange-share-btn'
+    shareBtn.textContent = 'Share'
+    shareBtn.title = 'Share this exchange and return to preview'
+    shareBtn.addEventListener('click', (event) => {
+      event.preventDefault()
+      event.stopPropagation()
+      cardSourceMode = 'session'
+      selectedIds = new Set(ex.items.map(({ msg }) => msg.id))
+      lastToggledIndex = ex.items[0].idx
+      setPickerOpen(false)
+      render()
+      setStatus(`Selected exchange #${ex.exchangeNumber} (${ex.items.length} turns)`)
+    })
+
+    head.append(headLeft, shareBtn)
+    card.appendChild(head)
+
+    const turnsWrap = document.createElement('div')
+    turnsWrap.className = 'exchange-turns'
+
+    for (const { msg, idx } of ex.items) {
+      const checked = selectedIds.has(msg.id)
+      const isExpanded = expandedTurnIds.has(msg.id)
+      const plain = stripMarkdownForPreview(msg.text)
+
+      const row = document.createElement('label')
+      row.className = 'exchange-turn'
+
+      const cb = document.createElement('input')
+      cb.type = 'checkbox'
+      cb.checked = checked
+      cb.addEventListener('click', (event) => {
+        cardSourceMode = 'session'
+        if (event.shiftKey && lastToggledIndex >= 0 && lastToggledIndex !== idx) {
+          const start = Math.min(lastToggledIndex, idx)
+          const end = Math.max(lastToggledIndex, idx)
+          const shouldSelect = cb.checked
+          for (let k = start; k <= end; k += 1) {
+            if (shouldSelect) selectedIds.add(msgs[k].id)
+            else selectedIds.delete(msgs[k].id)
+          }
+          lastToggledIndex = idx
+          render()
+          return
+        }
+        if (cb.checked) selectedIds.add(msg.id)
+        else selectedIds.delete(msg.id)
+        lastToggledIndex = idx
+        render()
+      })
+
+      const body = document.createElement('div')
+      body.className = 'exchange-turn-body'
+
+      const meta = document.createElement('div')
+      meta.className = 'exchange-turn-meta'
+      const role = document.createElement('span')
+      role.className = `turn-role ${msg.role}`
+      role.textContent = msg.role === 'user' ? userName : agentName
+      meta.appendChild(role)
+
+      if (plain.length > 140) {
+        const expandBtn = document.createElement('button')
+        expandBtn.type = 'button'
+        expandBtn.className = 'turn-expand-btn'
+        expandBtn.textContent = isExpanded ? 'Less' : 'More'
+        expandBtn.addEventListener('click', (event) => {
+          event.preventDefault()
+          event.stopPropagation()
+          if (expandedTurnIds.has(msg.id)) expandedTurnIds.delete(msg.id)
+          else expandedTurnIds.add(msg.id)
+          renderExchangeList()
+        })
+        meta.appendChild(expandBtn)
+      }
+
+      const snippet = document.createElement('div')
+      snippet.className = 'turn-snippet' + (isExpanded ? ' expanded' : '')
+      appendHighlightedText(snippet, isExpanded ? msg.text : plain, query)
+
+      body.append(meta, snippet)
+      row.append(cb, body)
+      turnsWrap.appendChild(row)
+    }
+
+    card.appendChild(turnsWrap)
+    turnExchangeListEl.appendChild(card)
+  }
+
+  if (activeTranscript.limited && pickerSortNewest) {
+    turnExchangeListEl.appendChild(createLimitedBanner())
+  }
+  turnExchangeListEl.scrollTop = prevScrollTop
+}
+
+function renderPasteTurns() {
+  pasteAgentSelectEl.value = pasteAgent
+  const userName = resolveUserLabel()
+  const agentName = formatAgentName(pasteAgent)
+  pasteTurnsListEl.replaceChildren()
+
+  pasteTurns.forEach((turn, idx) => {
+    const box = document.createElement('div')
+    box.className = 'paste-turn-box'
+
+    const head = document.createElement('div')
+    head.className = 'paste-turn-head'
+
+    const roleBtn = document.createElement('button')
+    roleBtn.type = 'button'
+    roleBtn.className = 'paste-role-btn'
+    roleBtn.textContent = turn.role === 'user' ? userName : agentName
+    roleBtn.title = 'Click to switch between Prompt and Reply'
+    roleBtn.addEventListener('click', () => {
+      turn.role = turn.role === 'user' ? 'assistant' : 'user'
+      renderPasteTurns()
+    })
+
+    const roleHint = document.createElement('span')
+    roleHint.className = 'paste-role-hint'
+    roleHint.textContent = turn.role === 'user' ? 'Prompt (optional)' : 'Reply (Markdown)'
+
+    head.append(roleBtn, roleHint)
+
+    if (pasteTurns.length > 1) {
+      const rmBtn = document.createElement('button')
+      rmBtn.type = 'button'
+      rmBtn.className = 'paste-remove-btn'
+      rmBtn.textContent = '×'
+      rmBtn.title = 'Remove turn'
+      rmBtn.setAttribute('aria-label', 'Remove turn')
+      rmBtn.addEventListener('click', () => {
+        pasteTurns.splice(idx, 1)
+        if (lastFocusedPasteId === turn.id) {
+          lastFocusedPasteId = pasteTurns[pasteTurns.length - 1]?.id || ''
+        }
+        renderPasteTurns()
+      })
+      head.appendChild(rmBtn)
+    }
+
+    const ta = document.createElement('textarea')
+    ta.className = 'paste-textarea'
+    ta.value = turn.text
+    ta.placeholder =
+      turn.role === 'user'
+        ? 'Paste user prompt (or leave blank for reply-only card)…'
+        : 'Paste assistant reply (supports Markdown, tables & code)…'
+    ta.addEventListener('focus', () => {
+      lastFocusedPasteId = turn.id
+    })
+    ta.addEventListener('input', () => {
+      turn.text = ta.value
+      if (cardSourceMode === 'paste') {
+        scalerEl.replaceChildren(buildCardDom(activeCardData()))
+      }
+    })
+
+    box.append(head, ta)
+    pasteTurnsListEl.appendChild(box)
+  })
+}
+
+async function handlePasteFromClipboard() {
+  if (!navigator.clipboard?.readText) {
+    setStatus('Click inside a box and press ⌘V / Ctrl+V to paste.', '')
+    return
+  }
+  try {
+    const clip = (await navigator.clipboard.readText()).trim()
+    if (!clip) {
+      setStatus('Clipboard has no plain text.', '')
+      return
+    }
+    let target =
+      pasteTurns.find((t) => t.id === lastFocusedPasteId && !t.text.trim()) ||
+      pasteTurns.find((t) => !t.text.trim()) ||
+      pasteTurns.find((t) => t.id === lastFocusedPasteId) ||
+      pasteTurns[pasteTurns.length - 1]
+    if (!target) {
+      target = { id: `paste-${pasteNextId++}`, role: 'assistant', text: '' }
+      pasteTurns.push(target)
+    }
+    target.text = target.text.trim() ? `${target.text.trim()}\n\n${clip}` : clip
+    renderPasteTurns()
+    setStatus(`Pasted ${clip.length} chars from clipboard`, 'ok')
+  } catch {
+    setStatus('Clipboard read blocked — click inside a box and press ⌘V / Ctrl+V.', '')
+  }
 }
 
 function matchesLastN(n) {
@@ -434,65 +895,27 @@ function matchesLastN(n) {
   return slice.every((m) => selectedIds.has(m.id))
 }
 
-function renderTurnPicker() {
+function renderTurnHeaderAndChips() {
   const msgs = activeTranscript.messages
   const total = msgs.length
   const picked = msgs.filter((m) => selectedIds.has(m.id)).length
-  turnCountLabelEl.textContent = `Turns ${picked}/${total}`
-
-  const isAll = total > 0 && picked === total
-  pickAllBtn.classList.toggle('active', isAll)
-  pickLast2Btn.classList.toggle('active', !isAll && matchesLastN(2))
-  pickLast4Btn.classList.toggle('active', !isAll && matchesLastN(4))
-
-  turnListEl.replaceChildren()
-  msgs.forEach((msg, idx) => {
-    const checked = selectedIds.has(msg.id)
-    const row = document.createElement('label')
-    row.className = 'turn-item' + (checked ? ' selected' : '')
-    const cb = document.createElement('input')
-    cb.type = 'checkbox'
-    cb.checked = checked
-    cb.addEventListener('click', (event) => {
-      if (event.shiftKey && lastToggledIndex >= 0 && lastToggledIndex !== idx) {
-        const start = Math.min(lastToggledIndex, idx)
-        const end = Math.max(lastToggledIndex, idx)
-        const shouldSelect = cb.checked
-        for (let k = start; k <= end; k += 1) {
-          if (shouldSelect) selectedIds.add(msgs[k].id)
-          else selectedIds.delete(msgs[k].id)
-        }
-        lastToggledIndex = idx
-        render()
-        return
-      }
-      if (cb.checked) selectedIds.add(msg.id)
-      else selectedIds.delete(msg.id)
-      lastToggledIndex = idx
-      render()
-    })
-    const role = document.createElement('span')
-    role.className = `turn-role ${msg.role}`
-    const roleLabel =
-      msg.role === 'user' ? resolveUserLabel() : formatAgentName(activeTranscript.agent)
-    role.textContent = roleLabel
-    role.title = roleLabel
-    const text = document.createElement('span')
-    text.className = 'turn-preview'
-    text.textContent = msg.text.replace(/\s+/g, ' ').trim().slice(0, 72)
-    const onlyBtn = document.createElement('button')
-    onlyBtn.type = 'button'
-    onlyBtn.className = 'turn-only-btn'
-    onlyBtn.title = 'Share just this exchange'
-    onlyBtn.textContent = 'Only'
-    onlyBtn.addEventListener('click', (event) => {
-      event.preventDefault()
-      event.stopPropagation()
-      selectExchangeAround(idx)
-    })
-    row.append(cb, role, text, onlyBtn)
-    turnListEl.appendChild(row)
-  })
+  if (cardSourceMode === 'paste') {
+    const pastedCount = nonEmptyPasteMessages().length
+    turnCountLabelEl.textContent = `Pasted · ${pastedCount}`
+    pickAllBtn.classList.remove('active')
+    pickLast2Btn.classList.remove('active')
+    pickLast4Btn.classList.remove('active')
+  } else {
+    turnCountLabelEl.textContent = `Turns ${picked}/${total}`
+    const isAll = total > 0 && picked === total
+    pickAllBtn.classList.toggle('active', isAll)
+    pickLast2Btn.classList.toggle('active', !isAll && matchesLastN(2))
+    pickLast4Btn.classList.toggle('active', !isAll && matchesLastN(4))
+  }
+  renderPickerTabs()
+  if (pickerOpen && pickerTab === 'session') {
+    renderExchangeList()
+  }
 }
 
 function renderSwatches() {
@@ -586,20 +1009,53 @@ function applyClipboardTooltip() {
   }
 }
 
-function formatSessionLabel(s) {
+function baseSessionLabel(s) {
   if (s.workspace && s.workspace !== s.title) {
     return `${s.workspace} / ${s.title}`
   }
   return s.title
 }
 
+function resolveDefaultCardTitle(metaInfo) {
+  if (!metaInfo) return 'Orca Conversation'
+  const title = (metaInfo.title || '').trim()
+  const ws = (metaInfo.workspace || '').trim()
+  if (title.toLowerCase() === 'home chat' && ws) {
+    return `${ws} · Home Chat`
+  }
+  return title || ws || 'Orca Conversation'
+}
+
 function renderSessionOptions() {
   sessionSelectEl.replaceChildren()
+  const baseCounts = new Map()
+  for (const s of sessions) {
+    const lbl = baseSessionLabel(s)
+    baseCounts.set(lbl, (baseCounts.get(lbl) || 0) + 1)
+  }
+  const agentCounts = new Map()
+  for (const s of sessions) {
+    const key = `${baseSessionLabel(s)}::${formatAgentName(s.agent)}`
+    agentCounts.set(key, (agentCounts.get(key) || 0) + 1)
+  }
+
   for (const s of sessions) {
     const opt = document.createElement('option')
     opt.value = s.id
-    opt.textContent = formatSessionLabel(s)
-    opt.title = `${s.title} · ${s.agent}`
+    const base = baseSessionLabel(s)
+    let label = base
+    if ((baseCounts.get(base) || 0) > 1) {
+      const agentName = formatAgentName(s.agent)
+      const withAgent = `${base} · ${agentName}`
+      if ((agentCounts.get(`${base}::${agentName}`) || 0) > 1) {
+        const hint = (s.preview || '').slice(0, 16)
+        label = hint ? `${withAgent} (${hint}…)` : `${withAgent} #${s.id.slice(0, 4)}`
+      } else {
+        label = withAgent
+      }
+    }
+    opt.textContent = label
+    opt.title = `${label} · ${formatAgentName(s.agent)}`
     sessionSelectEl.appendChild(opt)
   }
   const demoOpt = document.createElement('option')
@@ -618,8 +1074,10 @@ function render() {
   matValueEl.textContent = `Mat ${effectiveMat}`
   matPopoverValueEl.textContent = `${effectiveMat}px`
   matPopoverNoteEl.hidden = state.backdrop !== 'none'
-  if (titleInputEl.value !== activeTranscript.title) {
-    titleInputEl.value = activeTranscript.title
+
+  const currentTitle = cardSourceMode === 'paste' ? pastedCardTitle : activeTranscript.title
+  if (document.activeElement !== titleInputEl && titleInputEl.value !== currentTitle) {
+    titleInputEl.value = currentTitle
   }
   if (document.activeElement !== userLabelInputEl) {
     userLabelInputEl.value = customUserLabel
@@ -645,7 +1103,7 @@ function render() {
     el.setAttribute('aria-pressed', String(active))
   })
 
-  renderTurnPicker()
+  renderTurnHeaderAndChips()
   renderSwatches()
   updateSaveInfoNote()
   scalerEl.replaceChildren(buildCardDom(activeCardData()))
@@ -663,8 +1121,9 @@ function sanitizeSlug(raw) {
 
 function resolveFilename() {
   const rawTpl = (filenameTemplate || '').trim() || DEFAULT_FILENAME_TEMPLATE
-  const dateStr = activeTranscript.meta?.date || new Date().toISOString().slice(0, 10)
-  const titleSlug = sanitizeSlug(activeTranscript.title) || 'card'
+  const cardData = activeCardData()
+  const dateStr = cardData.meta?.date || new Date().toISOString().slice(0, 10)
+  const titleSlug = sanitizeSlug(cardData.title) || 'card'
   const expanded = rawTpl
     .replace(/\{preset\}/g, state.preset)
     .replace(/\{theme\}/g, state.theme)
@@ -738,7 +1197,7 @@ async function sendPngToWorker(action, dataUrl, filename) {
 async function handleCopyImage() {
   const cardData = activeCardData()
   if (cardData.messages.length === 0) {
-    setStatus('Select at least one turn first.', 'error')
+    setStatus('Select or paste at least one turn first.', 'error')
     return
   }
   setOpenPopover(null)
@@ -774,7 +1233,7 @@ async function handleCopyImage() {
 async function handleSaveAs() {
   const cardData = activeCardData()
   if (cardData.messages.length === 0) {
-    setStatus('Select at least one turn first.', 'error')
+    setStatus('Select or paste at least one turn first.', 'error')
     return
   }
   setOpenPopover(null)
@@ -815,60 +1274,147 @@ async function handleSaveAs() {
   }
 }
 
-async function loadStatus() {
-  if (!window.orca?.plugin?.request) return
-  try {
-    const status = await window.orca.plugin.request('share.getStatus')
-    if (status?.outputDir) {
-      fallbackOutputDir = status.outputDir
-      updateSaveInfoNote()
-    }
-    if (typeof status?.username === 'string' && status.username.trim()) {
-      detectedUsername = status.username.trim()
-    }
-    if (status?.clipboard) {
-      clipboardInfo = status.clipboard
-      applyClipboardTooltip()
-    }
-  } catch {
-    // status is best-effort for UI hints
+function applyStatusInfo(status) {
+  if (!status) return
+  if (status.outputDir) {
+    fallbackOutputDir = status.outputDir
+    updateSaveInfoNote()
   }
-  try {
-    if (window.orca?.storage?.get) {
-      const saved = await window.orca.storage.get(USER_NAME_STORAGE_KEY)
-      if (typeof saved === 'string') {
-        customUserLabel = saved
-      }
-    }
-  } catch {
-    // storage override is optional
+  if (typeof status.username === 'string' && status.username.trim()) {
+    detectedUsername = status.username.trim()
   }
-  render()
+  if (status.clipboard) {
+    clipboardInfo = status.clipboard
+    applyClipboardTooltip()
+  }
 }
 
-async function loadEnvironmentsList({ preserveSelection = true } = {}) {
-  if (!window.orca?.plugin?.request) return
-  try {
-    const res = await window.orca.plugin.request('share.listEnvironments')
-    environments = Array.isArray(res?.environments) ? res.environments : []
-    if (!preserveSelection || !activeEnvironment) {
-      if (res?.detectedEnvironment && res.detectedEnvironment !== 'local') {
-        activeEnvironment = res.detectedEnvironment
-      } else {
-        activeEnvironment = res?.selectedEnvironment || 'local'
+function applyTranscriptData(sessionId, transcript, { preserveSelection = false } = {}) {
+  const prevSessionId = activeSessionId
+  activeSessionId = sessionId
+  sessionSelectEl.value = sessionId
+  const metaInfo = sessions.find((s) => s.id === sessionId)
+  const envLabel = resolveActiveEnvironmentLabel()
+  const msgs = Array.isArray(transcript?.messages) ? transcript.messages : []
+  const agentId = transcript?.agent || metaInfo?.agent || 'agent'
+
+  const prevSelected = preserveSelection && prevSessionId === sessionId ? new Set(selectedIds) : null
+  const prevMsgIds = new Set(activeTranscript.messages.map((m) => m.id))
+  const wasSelectingTail =
+    prevSelected &&
+    activeTranscript.messages.length > 0 &&
+    prevSelected.has(activeTranscript.messages[activeTranscript.messages.length - 1].id)
+
+  activeTranscript = {
+    title: resolveDefaultCardTitle(metaInfo),
+    agent: agentId,
+    messages: msgs,
+    limited: transcript?.limited === true,
+    toolCount: transcript?.toolCount || 0,
+    meta: {
+      name: `${metaInfo?.workspace || 'Orca'} · ${formatAgentName(agentId)}`,
+      params: [
+        activeEnvironment === 'local' ? '' : envLabel,
+        transcript?.kind === 'chat' ? 'Chat' : 'Terminal',
+        `${msgs.length} msgs`
+      ].filter(Boolean),
+      date: new Date(metaInfo?.updatedAt || Date.now()).toISOString().slice(0, 10)
+    }
+  }
+
+  if (prevSelected && prevSelected.size > 0) {
+    const kept = msgs.filter((m) => prevSelected.has(m.id)).map((m) => m.id)
+    if (wasSelectingTail) {
+      // Include newly arrived tail messages when user was following the tail
+      for (const m of msgs) {
+        if (!prevMsgIds.has(m.id)) kept.push(m.id)
       }
     }
+    selectedIds = kept.length > 0 ? new Set(kept) : new Set(msgs.slice(-2).map((m) => m.id))
+  } else {
+    selectedIds = new Set(msgs.slice(-2).map((m) => m.id))
+    expandedTurnIds.clear()
+    lastToggledIndex = -1
+  }
+}
+
+async function syncActive({ environment, force = false, followActive = true, silent = false } = {}) {
+  if (!window.orca?.plugin?.request) return
+  const gen = ++syncGeneration
+  refreshSessionsBtn.disabled = true
+  if (!silent) {
+    setStatus(environment ? `Loading ${environment}…` : 'Syncing active session…')
+  }
+  try {
+    const payload = { force: Boolean(force), followActive: Boolean(followActive) }
+    if (environment !== undefined) payload.environment = environment
+    const res = await window.orca.plugin.request('share.syncActive', payload)
+    if (gen !== syncGeneration) return
+
+    applyStatusInfo(res?.status)
+    if (Array.isArray(res?.environments)) {
+      environments = res.environments
+    }
+    if (typeof res?.activeEnvironment === 'string' && res.activeEnvironment.trim()) {
+      activeEnvironment = res.activeEnvironment.trim()
+    }
     renderEnvironmentOptions()
+
+    sessions = Array.isArray(res?.sessions) ? res.sessions : []
+    const envLabel = resolveActiveEnvironmentLabel()
+
+    if (res?.error) {
+      renderSessionOptions()
+      if (res.errorCode === 'remote_runtime_unavailable') {
+        setStatus(`Server "${envLabel}" unreachable — check pairing or switch to Local.`, 'error')
+      } else {
+        setStatus(`Sessions error (${envLabel}): ${res.error}`, 'error')
+      }
+      render()
+      return
+    }
+
+    if (res?.activeSessionId && res?.transcript) {
+      const sameSession = res.activeSessionId === activeSessionId
+      if (cardSourceMode !== 'paste' || !silent) {
+        cardSourceMode = 'session'
+      }
+      applyTranscriptData(res.activeSessionId, res.transcript, { preserveSelection: sameSession })
+      renderSessionOptions()
+      render()
+      const msgsLen = activeTranscript.messages.length
+      const suffix = res.fromCache ? ' · cached' : ''
+      setStatus(`${envLabel} · ${msgsLen} msgs${suffix}`, '')
+    } else if (sessions.length === 0) {
+      activeSessionId = DEMO_SESSION_ID
+      renderSessionOptions()
+      render()
+      const firstPaired = environments.find((e) => e.kind === 'paired')
+      if (activeEnvironment === 'local' && firstPaired) {
+        setStatus(`No local sessions — switch machine to ${firstPaired.name || firstPaired.id}.`, '')
+      } else {
+        setStatus(`No active sessions on ${envLabel}.`, '')
+      }
+    } else {
+      renderSessionOptions()
+      render()
+      setStatus(`${sessions.length} sessions · ${envLabel}`, '')
+    }
   } catch (err) {
-    renderEnvironmentOptions()
+    if (gen !== syncGeneration) return
     const msg = err?.code ? `${err.code}: ${err.message}` : err?.message || String(err)
-    setStatus(`Failed to list environments: ${msg}`, 'error')
+    setStatus(`Sync failed: ${msg}`, 'error')
+  } finally {
+    if (gen === syncGeneration) {
+      refreshSessionsBtn.disabled = false
+    }
   }
 }
 
 async function applySelectedEnvironment(env) {
   const next = String(env || '').trim() || 'local'
   activeEnvironment = next
+  setAutoFollow(false)
   setOpenPopover(null)
   renderEnvironmentOptions()
   if (window.orca?.plugin?.request) {
@@ -880,64 +1426,11 @@ async function applySelectedEnvironment(env) {
       return
     }
   }
-  hasAutoLoaded = false
-  userManuallyPickedSession = false
-  sessions = []
-  activeSessionId = DEMO_SESSION_ID
-  renderSessionOptions()
-  await loadSessionsList({ followActive: true })
+  await syncActive({ environment: next, force: false, followActive: false })
 }
 
-async function loadSessionsList({ followActive = true } = {}) {
-  if (!window.orca?.plugin?.request) return
-  refreshSessionsBtn.disabled = true
-  const envLabel = resolveActiveEnvironmentLabel()
-  try {
-    const res = await window.orca.plugin.request('share.listSessions', {
-      environment: activeEnvironment
-    })
-    sessions = Array.isArray(res?.sessions) ? res.sessions : []
-    renderSessionOptions()
-    if (res?.error) {
-      if (res.errorCode === 'remote_runtime_unavailable') {
-        setStatus(`Server "${envLabel}" unreachable — check pairing or switch to Local.`, 'error')
-      } else {
-        setStatus(`Sessions error (${envLabel}): ${res.error}`, 'error')
-      }
-      return
-    }
-    if (sessions.length === 0 && activeEnvironment === 'local') {
-      const firstPaired = environments.find((e) => e.kind === 'paired')
-      if (firstPaired) {
-        setStatus(`No local sessions — switch machine to ${firstPaired.name || firstPaired.id}.`, '')
-        return
-      }
-    }
-    if (followActive && !userManuallyPickedSession && sessions.length > 0) {
-      const matchedActive =
-        res?.activeSessionId && sessions.some((s) => s.id === res.activeSessionId)
-          ? res.activeSessionId
-          : null
-      const preferred =
-        (matchedActive ? sessions.find((s) => s.id === matchedActive) : null) ||
-        sessions.find((s) => s.preview && s.preview.length > 0) ||
-        sessions[0]
-      if (preferred && (!hasAutoLoaded || preferred.id !== activeSessionId)) {
-        hasAutoLoaded = true
-        await loadSelectedSession(preferred.id)
-        return
-      }
-    }
-    setStatus(`${sessions.length} sessions · ${envLabel}`, '')
-  } catch (err) {
-    const msg = err?.code ? `${err.code}: ${err.message}` : err?.message || String(err)
-    setStatus(`Failed to list sessions: ${msg}`, 'error')
-  } finally {
-    refreshSessionsBtn.disabled = false
-  }
-}
-
-async function loadSelectedSession(sessionId) {
+async function loadSelectedSession(sessionId, { force = false } = {}) {
+  cardSourceMode = 'session'
   activeSessionId = sessionId
   sessionSelectEl.value = sessionId
   if (sessionId === DEMO_SESSION_ID) {
@@ -945,9 +1438,13 @@ async function loadSelectedSession(sessionId) {
       title: MOCK_CARD.title,
       agent: MOCK_CARD.agent || 'antigravity',
       messages: MOCK_CARD.messages.map((m) => ({ ...m })),
-      meta: MOCK_CARD.meta
+      meta: MOCK_CARD.meta,
+      limited: false,
+      toolCount: 0
     }
     selectedIds = new Set(activeTranscript.messages.map((m) => m.id))
+    expandedTurnIds.clear()
+    lastToggledIndex = -1
     render()
     return
   }
@@ -955,32 +1452,15 @@ async function loadSelectedSession(sessionId) {
   const envLabel = resolveActiveEnvironmentLabel()
   setStatus(`Loading from ${envLabel}…`)
   try {
-    const metaInfo = sessions.find((s) => s.id === sessionId)
     const transcript = await window.orca.plugin.request('share.readSession', {
       sessionId,
       limit: 100,
-      environment: activeEnvironment
+      environment: activeEnvironment,
+      force: Boolean(force)
     })
-    const msgs = Array.isArray(transcript?.messages) ? transcript.messages : []
-    const agentId = transcript?.agent || metaInfo?.agent || 'agent'
-    activeTranscript = {
-      title: metaInfo?.title || 'Orca Conversation',
-      agent: agentId,
-      messages: msgs,
-      meta: {
-        name: `${metaInfo?.workspace || 'Orca'} · ${formatAgentName(agentId)}`,
-        params: [
-          activeEnvironment === 'local' ? '' : envLabel,
-          transcript.kind === 'chat' ? 'Chat' : 'Terminal',
-          `${msgs.length} msgs`
-        ].filter(Boolean),
-        date: new Date(metaInfo?.updatedAt || Date.now()).toISOString().slice(0, 10)
-      }
-    }
-    selectedIds = new Set(msgs.slice(-2).map((m) => m.id))
-    lastToggledIndex = -1
+    applyTranscriptData(sessionId, transcript, { preserveSelection: false })
     render()
-    setStatus(`${msgs.length} msgs · ${transcript.toolCount || 0} tools omitted`)
+    setStatus(`${activeTranscript.messages.length} msgs · ${activeTranscript.toolCount} tools omitted`)
   } catch (err) {
     const msg =
       err?.code === 'remote_runtime_unavailable'
@@ -992,7 +1472,21 @@ async function loadSelectedSession(sessionId) {
   }
 }
 
-// Wire controls
+async function loadSavedUserLabel() {
+  try {
+    if (window.orca?.storage?.get) {
+      const saved = await window.orca.storage.get(USER_NAME_STORAGE_KEY)
+      if (typeof saved === 'string') {
+        customUserLabel = saved
+        render()
+      }
+    }
+  } catch {
+    // storage override is optional
+  }
+}
+
+// --- Wire Controls ---
 envSelectEl.addEventListener('change', () => {
   const chosen = envSelectEl.value
   if (chosen === CUSTOM_ENV_OPTION) {
@@ -1026,20 +1520,94 @@ customEnvInputEl.addEventListener('keydown', (event) => {
 })
 
 sessionSelectEl.addEventListener('change', () => {
-  hasAutoLoaded = true
-  userManuallyPickedSession = true
+  setAutoFollow(false)
   void loadSelectedSession(sessionSelectEl.value)
 })
 
 refreshSessionsBtn.addEventListener('click', () => {
-  userManuallyPickedSession = false
-  void (async () => {
-    await loadEnvironmentsList({ preserveSelection: true })
-    await loadSessionsList({ followActive: true })
-  })()
+  if (autoFollow) {
+    void syncActive({ force: true, followActive: true })
+  } else {
+    void syncActive({ environment: activeEnvironment, force: true, followActive: false })
+  }
 })
 
-turnPopoverBtn.addEventListener('click', () => togglePopover('turns'))
+followToggleBtn.addEventListener('click', () => {
+  if (autoFollow) {
+    setAutoFollow(false)
+    setStatus('Auto-follow paused')
+  } else {
+    setAutoFollow(true)
+    void syncActive({ force: false, followActive: true })
+  }
+})
+
+turnPopoverBtn.addEventListener('click', () => setPickerOpen(!pickerOpen))
+pickerDoneBtn.addEventListener('click', () => setPickerOpen(false))
+
+document.querySelectorAll('[data-picker-tab]').forEach((el) => {
+  el.addEventListener('click', () => setPickerTab(el.getAttribute('data-picker-tab')))
+})
+
+turnSearchInputEl.addEventListener('input', () => {
+  pickerQuery = turnSearchInputEl.value
+  renderExchangeList()
+})
+
+turnSearchClearBtn.addEventListener('click', () => {
+  pickerQuery = ''
+  turnSearchInputEl.value = ''
+  turnSearchInputEl.focus()
+  renderExchangeList()
+})
+
+pickerSortBtn.addEventListener('click', () => {
+  pickerSortNewest = !pickerSortNewest
+  renderExchangeList()
+})
+
+pickerPickedBtn.addEventListener('click', () => {
+  pickerOnlyPicked = !pickerOnlyPicked
+  renderExchangeList()
+})
+
+pickerClearBtn.addEventListener('click', () => {
+  cardSourceMode = 'session'
+  selectedIds = new Set()
+  render()
+})
+
+pasteAgentSelectEl.addEventListener('change', () => {
+  pasteAgent = pasteAgentSelectEl.value
+  renderPasteTurns()
+  if (cardSourceMode === 'paste') render()
+})
+
+pasteClipboardBtn.addEventListener('click', () => void handlePasteFromClipboard())
+
+pasteAddTurnBtn.addEventListener('click', () => {
+  const lastRole = pasteTurns[pasteTurns.length - 1]?.role
+  const nextRole = lastRole === 'user' ? 'assistant' : 'user'
+  const id = `paste-${pasteNextId++}`
+  pasteTurns.push({ id, role: nextRole, text: '' })
+  lastFocusedPasteId = id
+  renderPasteTurns()
+  const boxes = pasteTurnsListEl.querySelectorAll('textarea')
+  boxes[boxes.length - 1]?.focus()
+})
+
+pasteApplyBtn.addEventListener('click', () => {
+  const msgs = nonEmptyPasteMessages()
+  if (msgs.length === 0) {
+    setStatus('Paste at least one message first.', 'error')
+    return
+  }
+  cardSourceMode = 'paste'
+  setPickerOpen(false)
+  render()
+  setStatus(`Previewing ${msgs.length} pasted turn${msgs.length === 1 ? '' : 's'}`, 'ok')
+})
+
 matPopoverBtn.addEventListener('click', () => togglePopover('mat'))
 backdropPopoverBtn.addEventListener('click', () => togglePopover('backdrop'))
 
@@ -1049,14 +1617,17 @@ optionsToggleBtn.addEventListener('click', () => {
 })
 
 pickAllBtn.addEventListener('click', () => {
+  cardSourceMode = 'session'
   selectedIds = new Set(activeTranscript.messages.map((m) => m.id))
   render()
 })
 pickLast2Btn.addEventListener('click', () => {
+  cardSourceMode = 'session'
   selectedIds = new Set(activeTranscript.messages.slice(-2).map((m) => m.id))
   render()
 })
 pickLast4Btn.addEventListener('click', () => {
+  cardSourceMode = 'session'
   selectedIds = new Set(activeTranscript.messages.slice(-4).map((m) => m.id))
   render()
 })
@@ -1092,20 +1663,25 @@ matSlider.addEventListener('input', () => {
 })
 
 titleInputEl.addEventListener('input', () => {
-  activeTranscript = { ...activeTranscript, title: titleInputEl.value }
+  if (cardSourceMode === 'paste') {
+    pastedCardTitle = titleInputEl.value
+  } else {
+    activeTranscript = { ...activeTranscript, title: titleInputEl.value }
+  }
   scalerEl.replaceChildren(buildCardDom(activeCardData()))
   fitPreview()
 })
 
 userLabelInputEl.addEventListener('input', () => {
   customUserLabel = userLabelInputEl.value
-  renderTurnPicker()
+  renderTurnHeaderAndChips()
+  if (pickerOpen && pickerTab === 'paste') renderPasteTurns()
 })
 
 userLabelInputEl.addEventListener('change', () => {
   const value = userLabelInputEl.value.trim()
   customUserLabel = value
-  renderTurnPicker()
+  renderTurnHeaderAndChips()
   if (window.orca?.storage?.set) {
     void window.orca.storage.set(USER_NAME_STORAGE_KEY, value).catch(() => {})
   }
@@ -1119,13 +1695,14 @@ copyBtn.addEventListener('click', () => void handleCopyImage())
 saveAsBtn.addEventListener('click', () => void handleSaveAs())
 window.addEventListener('resize', fitPreview)
 
+// Instant active-session follow when panel is revealed (`whenHidden: "keep"`)
 async function followActiveOnReveal() {
-  if (!window.orca?.plugin?.request || userManuallyPickedSession) return
+  if (!window.orca?.plugin?.request || !autoFollow) return
   if (document.visibilityState === 'hidden') return
   const now = Date.now()
-  if (now - lastFollowCheckAt < 1500) return
+  if (now - lastFollowCheckAt < 1000) return
   lastFollowCheckAt = now
-  await loadSessionsList({ followActive: true })
+  await syncActive({ force: false, followActive: true, silent: true })
 }
 window.addEventListener('focus', () => void followActiveOnReveal())
 document.addEventListener('visibilitychange', () => {
@@ -1139,12 +1716,16 @@ document.addEventListener('pointerdown', (event) => {
 })
 
 document.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape' && openPopover) {
-    setOpenPopover(null)
+  if (event.key === 'Escape') {
+    if (openPopover) {
+      setOpenPopover(null)
+    } else if (pickerOpen) {
+      setPickerOpen(false)
+    }
   }
 })
 
-// Host theme syncing
+// Host theme & real-time workspace/worker push syncing
 function applyHostTheme(colorScheme) {
   const isLight = colorScheme === 'light'
   document.documentElement.classList.toggle('light', isLight)
@@ -1157,6 +1738,56 @@ if (initialHostTheme === 'light' || initialHostTheme === 'dark') {
 window.orca?.on?.('theme', ({ colorScheme }) => {
   applyHostTheme(colorScheme)
 })
+
+// Direct panel subscription to Orca's native `workspace.changed` event (instant follow while panel stays alive)
+window.orca?.on?.('workspace.changed', () => {
+  if (!autoFollow || !window.orca?.plugin?.request) return
+  if (workspaceSyncTimer) clearTimeout(workspaceSyncTimer)
+  workspaceSyncTimer = setTimeout(() => {
+    workspaceSyncTimer = null
+    void syncActive({ force: false, followActive: true, silent: true })
+  }, 140)
+})
+
+// Worker push events (real-time workspace switches & background stale-while-revalidate refreshes)
+window.orca?.plugin?.on?.('share.activeChanged', (payload) => {
+  if (!autoFollow || !payload) return
+  if (typeof payload.environment === 'string' && payload.environment.trim()) {
+    activeEnvironment = payload.environment.trim()
+    renderEnvironmentOptions()
+  }
+  if (Array.isArray(payload.sessions)) {
+    sessions = payload.sessions
+  }
+  if (payload.activeSessionId && payload.transcript) {
+    const sameSession = payload.activeSessionId === activeSessionId
+    if (cardSourceMode !== 'paste') {
+      applyTranscriptData(payload.activeSessionId, payload.transcript, { preserveSelection: sameSession })
+    }
+    renderSessionOptions()
+    render()
+    const envLabel = resolveActiveEnvironmentLabel()
+    setStatus(`${envLabel} · ${activeTranscript.messages.length} msgs`, '')
+  } else {
+    renderSessionOptions()
+  }
+})
+
+window.orca?.plugin?.on?.('share.sessionsUpdated', (payload) => {
+  if (!payload || payload.environment !== activeEnvironment) return
+  if (Array.isArray(payload.sessions)) {
+    sessions = payload.sessions
+    renderSessionOptions()
+  }
+})
+
+window.orca?.plugin?.on?.('share.transcriptUpdated', (payload) => {
+  if (!payload || payload.environment !== activeEnvironment || payload.sessionId !== activeSessionId) return
+  if (cardSourceMode === 'paste' || !payload.transcript) return
+  applyTranscriptData(payload.sessionId, payload.transcript, { preserveSelection: true })
+  render()
+})
+
 window.orca?.plugin?.on?.('share.saved', ({ path }) => {
   lastSavedNote = `Last saved: ${path}`
   updateSaveInfoNote()
@@ -1167,7 +1798,6 @@ window.orca?.plugin?.on?.('share.copied', ({ tool }) => {
 
 // Test/screenshot hooks
 window.__shareCardSetData = (cardData, options = {}) => {
-  hasAutoLoaded = true
   if (typeof options.dpr === 'number' && [1, 2, 3].includes(options.dpr)) {
     dpr = options.dpr
   }
@@ -1179,6 +1809,9 @@ window.__shareCardSetData = (cardData, options = {}) => {
   }
   if (typeof options.userLabel === 'string') {
     customUserLabel = options.userLabel
+  }
+  if (typeof options.autoFollow === 'boolean') {
+    setAutoFollow(options.autoFollow)
   }
   if (Array.isArray(options.environments)) {
     environments = options.environments
@@ -1194,23 +1827,51 @@ window.__shareCardSetData = (cardData, options = {}) => {
     activeSessionId = options.sessionId || DEMO_SESSION_ID
     renderSessionOptions()
   }
+  if (Array.isArray(options.pasteTurns)) {
+    pasteTurns = options.pasteTurns.map((t, idx) => ({
+      id: t.id || `paste-${idx + 1}`,
+      role: t.role === 'user' ? 'user' : 'assistant',
+      text: String(t.text || '')
+    }))
+  }
+  if (typeof options.pasteAgent === 'string') {
+    pasteAgent = options.pasteAgent
+  }
+  if (options.cardSourceMode === 'paste' || options.cardSourceMode === 'session') {
+    cardSourceMode = options.cardSourceMode
+  }
   activeTranscript = {
     title: cardData.title ?? '',
     agent: cardData.agent || 'antigravity',
     messages: Array.isArray(cardData.messages) ? cardData.messages : [],
-    meta: cardData.meta || MOCK_CARD.meta
+    meta: cardData.meta || MOCK_CARD.meta,
+    limited: options.limited === true,
+    toolCount: typeof options.toolCount === 'number' ? options.toolCount : 0
   }
   selectedIds = new Set(
     Array.isArray(options.selectedIds)
       ? options.selectedIds
       : activeTranscript.messages.map((m) => m.id)
   )
+  expandedTurnIds.clear()
   lastToggledIndex = -1
+  if (typeof options.pickerQuery === 'string') {
+    pickerQuery = options.pickerQuery
+  }
+  if (typeof options.pickerSortNewest === 'boolean') {
+    pickerSortNewest = options.pickerSortNewest
+  }
+  if (typeof options.pickerOnlyPicked === 'boolean') {
+    pickerOnlyPicked = options.pickerOnlyPicked
+  }
   if (typeof options.optionsOpen === 'boolean') {
     setOptionsOpen(options.optionsOpen)
   }
   if (options.openPopover !== undefined) {
     setOpenPopover(options.openPopover)
+  }
+  if (typeof options.pickerOpen === 'boolean') {
+    setPickerOpen(options.pickerOpen, options.pickerTab)
   }
   render()
 }
@@ -1222,13 +1883,11 @@ window.__shareCardExportPng = (overrideState, overrideCard, overrideDpr) => {
   return exportShareCardPngDataUrl(targetState, targetCard, targetDpr)
 }
 
+setAutoFollow(true)
 renderEnvironmentOptions()
 renderSessionOptions()
 render()
+
 if (window.orca?.plugin?.request) {
-  void (async () => {
-    await loadStatus()
-    await loadEnvironmentsList({ preserveSelection: false })
-    await loadSessionsList({ followActive: true })
-  })()
+  void Promise.all([loadSavedUserLabel(), syncActive({ force: false, followActive: true })])
 }

@@ -28,7 +28,7 @@
               <path d="m6 9 6 6 6-6" />
             </svg>
           </div>
-          <button type="button" class="icon-btn" id="refresh-sessions-btn" title="Refresh machines and sessions" aria-label="Refresh sessions">
+          <button type="button" class="icon-btn" id="refresh-sessions-btn" title="Force refresh machines and sessions" aria-label="Refresh sessions">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
               <path d="M3 3v5h5" />
@@ -38,20 +38,33 @@
           </button>
         </div>
 
-        <!-- Row 2: Turns popover trigger + quick chips -->
+        <!-- Row 2: Turns sheet trigger + Auto-follow pill + quick chips -->
         <div class="tb-row turns-row">
-          <button
-            type="button"
-            class="popover-trigger turns-trigger"
-            id="turn-popover-btn"
-            aria-expanded="false"
-            aria-controls="turns-popover"
-          >
-            <span id="turn-count-label">Turns 2/2</span>
-            <svg class="trigger-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="m6 9 6 6 6-6" />
-            </svg>
-          </button>
+          <div class="turns-left">
+            <button
+              type="button"
+              class="popover-trigger turns-trigger"
+              id="turn-popover-btn"
+              aria-expanded="false"
+              aria-controls="turn-picker-sheet"
+              title="Open full-height turn picker, search & paste"
+            >
+              <span id="turn-count-label">Turns 2/2</span>
+              <svg class="trigger-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m6 9 6 6 6-6" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              class="follow-pill active"
+              id="follow-toggle-btn"
+              aria-pressed="true"
+              title="Automatically following active Orca workspace (click to pause)"
+            >
+              <span class="follow-dot" aria-hidden="true"></span>
+              <span id="follow-toggle-label">Auto</span>
+            </button>
+          </div>
           <div class="quick-btns" role="group" aria-label="Quick turn selection">
             <button type="button" class="chip-btn" id="pick-last2-btn">Last 2</button>
             <button type="button" class="chip-btn" id="pick-last4-btn">Last 4</button>
@@ -102,20 +115,11 @@
               id="custom-env-input"
               type="text"
               class="text-input compact-input"
-              placeholder="Saved env name / ID (e.g. NUC)"
+              placeholder="Saved env name / ID (e.g. Memoh)"
               aria-label="Custom environment selector"
             />
             <button type="button" class="btn btn-secondary btn-compact" id="apply-custom-env-btn">Use</button>
           </div>
-        </div>
-
-        <!-- Popover: Turns checklist -->
-        <div class="tb-popover" id="turns-popover" hidden role="dialog" aria-label="Select conversation turns">
-          <div class="popover-head">
-            <span class="popover-title">Select turns</span>
-            <span class="popover-hint">Shift+click range</span>
-          </div>
-          <div class="turn-list" id="turn-list" role="group" aria-label="Conversation turns"></div>
         </div>
 
         <!-- Popover: Mat slider -->
@@ -140,10 +144,122 @@
         </div>
       </header>
 
-      <!-- Hero Preview Stage -->
-      <section class="preview-stage" id="preview-stage" aria-label="Card preview">
-        <div class="preview-scaler" id="preview-scaler"></div>
-      </section>
+      <!-- Stage Stack: Hero Preview + Full-Height Turn Picker / Paste Sheet -->
+      <div class="stage-stack">
+        <section class="preview-stage" id="preview-stage" aria-label="Card preview">
+          <div class="preview-scaler" id="preview-scaler"></div>
+        </section>
+
+        <section
+          class="turn-picker-sheet"
+          id="turn-picker-sheet"
+          hidden
+          role="dialog"
+          aria-label="Pick conversation turns or paste older messages"
+        >
+          <div class="picker-head">
+            <div class="segmented picker-tabs" role="tablist" aria-label="Turn source">
+              <button
+                type="button"
+                class="seg-btn active"
+                role="tab"
+                data-picker-tab="session"
+                aria-selected="true"
+              >
+                <span id="picker-tab-session-label">Session (2)</span>
+              </button>
+              <button
+                type="button"
+                class="seg-btn"
+                role="tab"
+                data-picker-tab="paste"
+                aria-selected="false"
+              >
+                Paste
+              </button>
+            </div>
+            <button type="button" class="btn btn-secondary picker-done-btn" id="picker-done-btn">Done</button>
+          </div>
+
+          <!-- Session Tab -->
+          <div class="picker-pane" id="picker-session-pane">
+            <div class="picker-search-row">
+              <div class="search-input-wrap">
+                <svg class="search-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="11" cy="11" r="8" />
+                  <path d="m21 21-4.3-4.3" />
+                </svg>
+                <input
+                  id="turn-search-input"
+                  type="text"
+                  class="text-input search-input"
+                  placeholder="Search messages…"
+                  aria-label="Search messages in this session"
+                />
+                <button
+                  type="button"
+                  class="search-clear-btn"
+                  id="turn-search-clear-btn"
+                  hidden
+                  aria-label="Clear search"
+                  title="Clear search"
+                >
+                  ×
+                </button>
+              </div>
+            </div>
+
+            <div class="picker-controls-row">
+              <div class="picker-control-chips">
+                <button type="button" class="chip-btn" id="picker-sort-btn" title="Toggle chronological order">
+                  Newest
+                </button>
+                <button type="button" class="chip-btn" id="picker-picked-btn" aria-pressed="false" title="Show only picked turns">
+                  Picked
+                </button>
+                <button type="button" class="chip-btn" id="picker-clear-btn" title="Clear selection">
+                  Clear
+                </button>
+              </div>
+              <span class="picker-match-meta" id="picker-match-meta">1 exchange</span>
+            </div>
+
+            <div class="exchange-list" id="turn-exchange-list" role="group" aria-label="Conversation exchanges"></div>
+          </div>
+
+          <!-- Paste Tab (for older messages beyond CLI 100-entry limit) -->
+          <div class="picker-pane paste-pane" id="picker-paste-pane" hidden>
+            <div class="paste-tip">
+              Copy any older message in Orca (⌘C / Ctrl+C) and paste below.
+            </div>
+            <div class="paste-meta-row">
+              <div class="select-wrap paste-agent-wrap">
+                <select id="paste-agent-select" class="select-input compact-input" aria-label="Agent name for pasted card">
+                  <option value="antigravity">Antigravity</option>
+                  <option value="claude">Claude</option>
+                  <option value="codex">Codex</option>
+                  <option value="pi">Pi</option>
+                  <option value="opencode">OpenCode</option>
+                  <option value="gemini">Gemini</option>
+                </select>
+                <svg class="select-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+              </div>
+              <button type="button" class="btn btn-secondary btn-compact" id="paste-clipboard-btn" title="Read plain text from clipboard into active box">
+                + Paste clipboard
+              </button>
+            </div>
+
+            <div class="paste-turns-list" id="paste-turns-list"></div>
+
+            <div class="paste-actions">
+              <button type="button" class="btn btn-secondary btn-compact" id="paste-add-turn-btn">+ Add turn</button>
+              <button type="button" class="btn btn-primary btn-compact paste-apply-btn" id="paste-apply-btn">Preview Card</button>
+            </div>
+          </div>
+        </section>
+      </div>
 
       <!-- Sticky Footer: collapsed Options (1 line) + exactly 2 buttons -->
       <footer class="panel-footer">

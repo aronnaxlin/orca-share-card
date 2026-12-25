@@ -5,6 +5,9 @@ export interface ShareEnvironmentOption {
   kind: 'local' | 'paired'
   platform: string | null
   endpoint: string | null
+  runtimeId: string | null
+  installationId?: string | null
+  pairedDeviceId?: string | null
   lastUsedAt: number
 }
 
@@ -15,11 +18,32 @@ export interface ShareClipboardSupport {
   reason?: string
 }
 
+export interface ShareStatusInfo {
+  outputDir: string
+  version: string
+  cliPath: string | null
+  display: string | null
+  platform: string
+  hostname: string
+  username: string
+  clipboard: ShareClipboardSupport
+  selectedEnvironment: string
+}
+
+export interface ShareActiveWorkspace {
+  workspaceId: string | null
+  displayName: string | null
+  hostId: string | null
+  path: string | null
+  environment: string
+}
+
 export interface ShareSessionSummary {
   id: string
   title: string
   workspace: string | null
   worktreeId?: string | null
+  bot?: string | null
   agent: string
   kind: 'chat' | 'terminal'
   state: string
@@ -45,26 +69,35 @@ export interface ShareSessionTranscript {
   limited: boolean
 }
 
+export interface ShareSyncResult {
+  status: ShareStatusInfo
+  environments: ShareEnvironmentOption[]
+  activeEnvironment: string
+  autoSelectedEnvironment: boolean
+  activeWorkspace: ShareActiveWorkspace | null
+  sessions: ShareSessionSummary[]
+  activeSessionId: string | null
+  transcript: ShareSessionTranscript | null
+  fromCache: boolean
+  error?: string
+  errorCode?: string
+}
+
 declare module 'orca' {
   interface PluginRequests {
+    /** Coalesced bootstrap & active-session sync in one round-trip (uses Host API + worker cache). */
+    'share.syncActive': {
+      input: { environment?: string; force?: boolean; followActive?: boolean } | undefined
+      output: ShareSyncResult
+    }
     /** Returns output directory, version, CLI path, platform info, clipboard support, and active environment. */
     'share.getStatus': {
       input: undefined
-      output: {
-        outputDir: string
-        version: string
-        cliPath: string | null
-        display: string | null
-        platform: string
-        hostname: string
-        username: string
-        clipboard: ShareClipboardSupport
-        selectedEnvironment: string
-      }
+      output: ShareStatusInfo
     }
     /** Lists the local machine and saved paired Orca server environments. */
     'share.listEnvironments': {
-      input: undefined
+      input: { force?: boolean } | undefined
       output: {
         environments: ShareEnvironmentOption[]
         localMachine: { name: string; platform: string }
@@ -81,7 +114,7 @@ declare module 'orca' {
     }
     /** Lists live Orca chat/terminal sessions via `orca --environment <env> agent list --json`. */
     'share.listSessions': {
-      input: { environment?: string } | undefined
+      input: { environment?: string; force?: boolean } | undefined
       output: {
         sessions: ShareSessionSummary[]
         environment: string
@@ -94,7 +127,7 @@ declare module 'orca' {
     }
     /** Reads structured user/assistant messages via `orca --environment <env> agent read --json`. */
     'share.readSession': {
-      input: { sessionId: string; limit?: number; environment?: string }
+      input: { sessionId: string; limit?: number; environment?: string; force?: boolean }
       output: ShareSessionTranscript
     }
     /** Validates a PNG data URL and writes it to ~/Downloads (or test override). */
@@ -141,6 +174,26 @@ declare module 'orca' {
     }
   }
   interface PluginPanelEvents {
+    /** Broadcast when focused workspace changes so open/kept panels switch immediately. */
+    'share.activeChanged': {
+      environment: string
+      activeWorkspace: ShareActiveWorkspace | null
+      sessions: ShareSessionSummary[]
+      activeSessionId: string | null
+      transcript: ShareSessionTranscript | null
+    }
+    /** Broadcast after a background stale-while-revalidate refresh updates a host's session list. */
+    'share.sessionsUpdated': {
+      environment: string
+      sessions: ShareSessionSummary[]
+      activeSessionId: string | null
+    }
+    /** Broadcast after a background refresh or agent update fetches newer transcript messages. */
+    'share.transcriptUpdated': {
+      environment: string
+      sessionId: string
+      transcript: ShareSessionTranscript
+    }
     /** Broadcast after a PNG card has been written to disk. */
     'share.saved': { path: string; filename: string; bytes: number }
     /** Broadcast after a PNG card has been copied to the clipboard. */
