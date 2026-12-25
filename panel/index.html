@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Share Card</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <main class="app">
+      <header class="panel-header">
+        <h1 class="panel-title">Share Card</h1>
+        <span class="panel-meta" id="preset-meta">360px · 2x PNG</span>
+      </header>
+
+      <div class="panel-scroll">
+        <section class="panel-section" aria-label="Conversation source">
+          <div class="source-row env-row">
+            <span class="field-tag">Machine</span>
+            <div class="select-wrap">
+              <select id="env-select" class="select-input" aria-label="Select Orca machine or paired server">
+                <option value="local">Local</option>
+                <option value="__custom__">Custom environment…</option>
+              </select>
+              <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m6 9 6 6 6-6" />
+              </svg>
+            </div>
+          </div>
+
+          <div class="custom-env-row" id="custom-env-row" hidden>
+            <input
+              id="custom-env-input"
+              type="text"
+              class="text-input"
+              placeholder="Saved environment name / ID (e.g. NUC)"
+              aria-label="Custom environment selector"
+            />
+            <button type="button" class="btn btn-secondary btn-compact" id="apply-custom-env-btn">Use</button>
+          </div>
+
+          <div class="source-row">
+            <div class="select-wrap">
+              <select id="session-select" class="select-input" aria-label="Select conversation session">
+                <option value="__demo__">Sample · Markdown showcase</option>
+              </select>
+              <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m6 9 6 6 6-6" />
+              </svg>
+            </div>
+            <button type="button" class="icon-btn" id="refresh-sessions-btn" title="Refresh sessions" aria-label="Refresh sessions">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                <path d="M3 3v5h5" />
+                <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+                <path d="M16 16h5v5" />
+              </svg>
+            </button>
+          </div>
+
+          <input
+            id="card-title-input"
+            type="text"
+            class="text-input"
+            placeholder="Card title (optional)"
+            aria-label="Card title"
+          />
+
+          <div class="turn-picker-wrap" id="turn-picker-wrap">
+            <div class="turn-picker-header">
+              <button type="button" class="collapse-btn" id="turn-toggle-btn" aria-expanded="true" aria-controls="turn-list">
+                <svg class="collapse-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+                <span id="turn-count-label">Turns 2/2</span>
+              </button>
+              <div class="quick-btns">
+                <button type="button" class="chip-btn" id="pick-last2-btn">Last 2</button>
+                <button type="button" class="chip-btn" id="pick-last4-btn">Last 4</button>
+                <button type="button" class="chip-btn" id="pick-all-btn">All</button>
+              </div>
+            </div>
+            <div class="turn-list" id="turn-list" role="group" aria-label="Select conversation turns"></div>
+          </div>
+        </section>
+
+        <section class="panel-section" aria-label="Card appearance">
+          <div class="prop-grid">
+            <span class="prop-label">Layout</span>
+            <div class="segmented" role="group" aria-label="Card preset">
+              <button type="button" class="seg-btn" data-preset="chat">Chat</button>
+              <button type="button" class="seg-btn" data-preset="post">Post</button>
+            </div>
+
+            <span class="prop-label">Card</span>
+            <div class="segmented" role="group" aria-label="Card theme">
+              <button type="button" class="seg-btn" data-theme="light">Light</button>
+              <button type="button" class="seg-btn" data-theme="dark">Dark</button>
+            </div>
+
+            <label class="prop-label" for="mat-slider">Mat</label>
+            <div class="slider-wrap">
+              <input id="mat-slider" type="range" min="0" max="96" step="4" value="16" />
+              <span class="mat-value" id="mat-value">16px</span>
+            </div>
+
+            <span class="prop-label">Backdrop</span>
+            <div class="swatch-row" id="backdrop-swatches" role="group" aria-label="Backdrop"></div>
+          </div>
+        </section>
+
+        <section class="preview-stage" id="preview-stage" aria-label="Card preview">
+          <div class="preview-scaler" id="preview-scaler"></div>
+        </section>
+      </div>
+
+      <footer class="panel-footer">
+        <div class="actions">
+          <button type="button" class="btn btn-primary" id="export-btn">Save PNG</button>
+          <button type="button" class="btn btn-secondary" id="copy-btn">Copy</button>
+          <button type="button" class="btn btn-ghost" id="save-as-btn">Save As…</button>
+        </div>
+        <div class="status" id="status" role="status" aria-live="polite"></div>
+      </footer>
+    </main>
+
+    <script type="module" src="main.mjs"></script>
+  </body>
+</html>

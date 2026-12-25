@@ -1,0 +1,21 @@
+NOTICE
+======
+
+This plugin (`orca-share-card`) includes layout constants, backdrop gradient
+definitions, and design specifications adapted from Lody:
+
+  Repository: https://github.com/LodyAI/Lody
+  Source file: packages/components/src/components/share-card/chat-share-card.tsx
+  License: Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+
+Adapted elements in `panel/card-design.mjs` and `panel/canvas-export.mjs`:
+- Destination preset widths and interior spacing grid (chat: 360px, post: 560px)
+- Mat slider bounds (`MIN_MAT`, `MAX_MAT`, `MAT_STEP`, `MIN_SIGN_OFF_MAT`, `DEFAULT_MAT`)
+- Six backdrop presets (`none`, `lody`, `welcome`, `aurora`, `ocean`, `sunset`)
+- Fixed single-gutter layout rhythm and sign-off fallback behavior
+
+Modifications made for Orca:
+- Replaced React/StyleX/MarkdownRenderer implementation with dependency-free
+  HTML/CSS DOM preview and pure Canvas 2D PNG exporter.
+- Added pinned light/dark card palettes isolated from the Orca host frame theme.
+- Rebranded default caption and sign-off labels to Orca Share Card.

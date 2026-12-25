@@ -1,0 +1,384 @@
+import { Buffer } from 'node:buffer'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, assert, mountWorker, test } from 'orca/testing'
+import * as main from './worker'
+import { buildEnvironmentCliArgs, capTranscriptMessages, normalizeEnvironmentSelector } from './orcaCli'
+
+// Minimal valid 1x1 transparent PNG
+const SAMPLE_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+const SAMPLE_PNG_DATA_URL = `data:image/png;base64,${SAMPLE_PNG_BASE64}`
+
+let tempDir: string | undefined
+
+afterEach(async () => {
+  main.__setOutputDirForTests(null)
+  main.__setCliAdapterForTests(null)
+  main.__setClipboardRunnerForTests(null)
+  if (tempDir) {
+    await rm(tempDir, { recursive: true, force: true })
+    tempDir = undefined
+  }
+})
+
+test('normalizeEnvironmentSelector and buildEnvironmentCliArgs validate selectors safely', () => {
+  assert.equal(normalizeEnvironmentSelector(undefined), 'local')
+  assert.equal(normalizeEnvironmentSelector('  '), 'local')
+  assert.equal(normalizeEnvironmentSelector(' Omarchy '), 'Omarchy')
+  assert.equal(normalizeEnvironmentSelector('relayed-wsl:Ubuntu'), 'relayed-wsl:Ubuntu')
+  assert.deepEqual(buildEnvironmentCliArgs('NUC', ['agent', 'list', '--json']), [
+    '--environment',
+    'NUC',
+    'agent',
+    'list',
+    '--json'
+  ])
+  assert.deepEqual(buildEnvironmentCliArgs('', ['agent', 'read', '--json']), [
+    '--environment',
+    'local',
+    'agent',
+    'read',
+    '--json'
+  ])
+  assert.throws(() => normalizeEnvironmentSelector('--evil'), /must not start with "-"/)
+  assert.throws(() => normalizeEnvironmentSelector('nuc\nrm -rf'), /control characters/)
+  assert.throws(() => normalizeEnvironmentSelector('a'.repeat(129)), /exceeds 128/)
+})
+
+test('share.getStatus returns outputDir, version, cliPath, platform, clipboard, and selectedEnvironment', async () => {
+  tempDir = await mkdtemp(join(tmpdir(), 'orca-share-card-test-'))
+  main.__setOutputDirForTests(tempDir)
+  main.__setCliAdapterForTests({
+    cliPath: () => '/mock/orca-ide',
+    listEnvironments: async () => ({
+      environments: [],
+      localMachine: { name: 'mock-mac', platform: 'darwin' },
+      detectedEnvironment: 'local',
+      cliPath: '/mock/orca-ide'
+    }),
+    listSessions: async (environment = 'local') => ({ sessions: [], environment, cliPath: '/mock/orca-ide' }),
+    readSession: async (sessionId, _limit, environment = 'local') => ({
+      sessionId,
+      environment,
+      agent: 'pi',
+      kind: 'chat',
+      state: 'done',
+      messages: [],
+      toolCount: 0,
+      limited: false
+    })
+  })
+
+  const worker = await mountWorker(main)
+  const status = await worker.request('share.getStatus')
+  assert.equal(status.outputDir, tempDir)
+  assert.equal(status.version, '0.1.0')
+  assert.equal(status.cliPath, '/mock/orca-ide')
+  assert.equal(status.platform, process.platform)
+  assert.equal(typeof status.hostname, 'string')
+  assert.equal(typeof status.clipboard.available, 'boolean')
+  assert.equal(status.selectedEnvironment, 'local')
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('share.listEnvironments, share.setEnvironment, and remote environment forwarding work end to end', async () => {
+  const seenListEnvs: string[] = []
+  const seenReadCalls: { sessionId: string; limit?: number; environment?: string }[] = []
+
+  main.__setCliAdapterForTests({
+    cliPath: () => '/mock/orca-ide',
+    listEnvironments: async () => ({
+      cliPath: '/mock/orca-ide',
+      localMachine: { name: 'macbook-pro', platform: 'darwin' },
+      detectedEnvironment: 'local',
+      environments: [
+        {
+          id: 'local',
+          name: 'macbook-pro',
+          kind: 'local',
+          platform: 'darwin',
+          endpoint: null,
+          lastUsedAt: 0
+        },
+        {
+          id: 'env-nuc-1',
+          name: 'NUC-Server',
+          kind: 'paired',
+          platform: 'linux',
+          endpoint: 'wss://nuc.example.com',
+          lastUsedAt: 1798124122572
+        }
+      ]
+    }),
+    listSessions: async (environment = 'local') => {
+      seenListEnvs.push(environment)
+      return {
+        cliPath: '/mock/orca-ide',
+        environment,
+        sessions: [
+          {
+            id: 'sess-1',
+            title: `Session on ${environment}`,
+            workspace: 'orca-share-card-plugin',
+            agent: 'pi',
+            kind: 'chat',
+            state: 'done',
+            updatedAt: 1000,
+            preview: 'Hello'
+          }
+        ]
+      }
+    },
+    readSession: async (sessionId, limit, environment = 'local') => {
+      seenReadCalls.push({ sessionId, limit, environment })
+      return {
+        sessionId,
+        environment,
+        agent: 'pi',
+        kind: 'chat',
+        state: 'done',
+        toolCount: 2,
+        limited: false,
+        messages: [
+          { id: 'msg-0', index: 0, role: 'user', text: 'Hi' },
+          { id: 'msg-1', index: 1, role: 'assistant', text: 'Hello from remote!' }
+        ]
+      }
+    }
+  })
+
+  const worker = await mountWorker(main)
+  const initialEnvs = await worker.request('share.listEnvironments')
+  assert.equal(initialEnvs.environments.length, 2)
+  assert.equal(initialEnvs.environments[1].name, 'NUC-Server')
+  assert.equal(initialEnvs.selectedEnvironment, 'local')
+
+  // Persist paired server environment
+  const setRes = await worker.request('share.setEnvironment', { environment: 'NUC-Server' })
+  assert.deepEqual(setRes, { ok: true, environment: 'NUC-Server' })
+  assert.equal(worker.host.data().storage.selectedEnvironment, 'NUC-Server')
+
+  const updatedEnvs = await worker.request('share.listEnvironments')
+  assert.equal(updatedEnvs.selectedEnvironment, 'NUC-Server')
+
+  // Uses persisted environment when omitted
+  const listDefault = await worker.request('share.listSessions')
+  assert.equal(listDefault.environment, 'NUC-Server')
+  assert.equal(listDefault.sessions[0].title, 'Session on NUC-Server')
+
+  // Explicit environment overrides persisted selection
+  const listLocal = await worker.request('share.listSessions', { environment: 'local' })
+  assert.equal(listLocal.environment, 'local')
+  assert.deepEqual(seenListEnvs, ['NUC-Server', 'local'])
+
+  const transcript = await worker.request('share.readSession', { sessionId: 'sess-1', limit: 50 })
+  assert.equal(transcript.environment, 'NUC-Server')
+  assert.equal(transcript.messages.length, 2)
+  assert.equal(transcript.toolCount, 2)
+  assert.deepEqual(seenReadCalls, [{ sessionId: 'sess-1', limit: 50, environment: 'NUC-Server' }])
+
+  // Rejects invalid selector
+  await assert.rejects(
+    () => worker.request('share.setEnvironment', { environment: '--bad-flag' }),
+    /must not start with "-"/
+  )
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('share.savePng writes valid PNG, sanitizes traversal filename, posts event, and notifies', async () => {
+  tempDir = await mkdtemp(join(tmpdir(), 'orca-share-card-test-'))
+  main.__setOutputDirForTests(tempDir)
+
+  const worker = await mountWorker(main)
+  const result = await worker.request('share.savePng', {
+    dataUrl: SAMPLE_PNG_DATA_URL,
+    filename: '../../etc/evil card!.png'
+  })
+
+  assert.equal(result.ok, true)
+  assert.equal(result.filename, 'evil-card-.png')
+  assert.equal(result.path, join(tempDir, 'evil-card-.png'))
+
+  const expectedBytes = Buffer.from(SAMPLE_PNG_BASE64, 'base64')
+  assert.equal(result.bytes, expectedBytes.length)
+
+  const written = await readFile(result.path)
+  assert.equal(expectedBytes.equals(written), true)
+
+  assert.deepEqual(worker.posts, [
+    {
+      event: 'share.saved',
+      payload: { path: result.path, filename: 'evil-card-.png', bytes: expectedBytes.length }
+    }
+  ])
+  assert.equal(worker.host.callsOf('notifications.show').length, 1)
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('share.copyPng copies decoded PNG bytes via clipboard runner and posts share.copied', async () => {
+  let receivedBytes: Uint8Array | undefined
+  main.__setClipboardRunnerForTests(async (buf) => {
+    receivedBytes = buf
+    return { ok: true, tool: 'xclip' }
+  })
+
+  const worker = await mountWorker(main)
+  const res = await worker.request('share.copyPng', { dataUrl: SAMPLE_PNG_DATA_URL })
+  const expected = Buffer.from(SAMPLE_PNG_BASE64, 'base64')
+  assert.deepEqual(res, { ok: true, bytes: expected.length, tool: 'xclip' })
+  assert.equal(receivedBytes !== undefined && expected.equals(receivedBytes), true)
+  assert.deepEqual(worker.posts, [
+    { event: 'share.copied', payload: { bytes: expected.length, tool: 'xclip' } }
+  ])
+  assert.equal(worker.host.callsOf('notifications.show').length, 1)
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('share.copyPng and chunked copy gracefully fall back to disk when clipboard is unavailable', async () => {
+  tempDir = await mkdtemp(join(tmpdir(), 'orca-share-card-test-'))
+  main.__setOutputDirForTests(tempDir)
+  main.__setClipboardRunnerForTests(async () => {
+    const err = new Error('No clipboard tool found (install xclip or wl-copy).') as Error & { code: string }
+    err.code = 'unavailable'
+    throw err
+  })
+
+  const worker = await mountWorker(main)
+  const expected = Buffer.from(SAMPLE_PNG_BASE64, 'base64')
+
+  // Direct copy fallback
+  const directRes = await worker.request('share.copyPng', {
+    dataUrl: SAMPLE_PNG_DATA_URL,
+    filename: 'fallback-direct.png'
+  })
+  assert.equal(directRes.ok, true)
+  assert.equal(directRes.tool, 'disk-fallback')
+  assert.equal(directRes.fallback, true)
+  assert.equal(directRes.filename, 'fallback-direct.png')
+  assert.equal(directRes.path, join(tempDir, 'fallback-direct.png'))
+  assert.match(directRes.reason || '', /No clipboard tool/)
+  assert.equal(expected.equals(await readFile(directRes.path!)), true)
+
+  // Chunked copy fallback
+  const mid = Math.floor(SAMPLE_PNG_DATA_URL.length / 2)
+  const begin = await worker.request('share.uploadBegin', {
+    action: 'copy',
+    filename: 'fallback-chunked.png',
+    totalChunks: 2
+  })
+  await worker.request('share.uploadChunk', {
+    uploadId: begin.uploadId,
+    index: 0,
+    data: SAMPLE_PNG_DATA_URL.slice(0, mid)
+  })
+  await worker.request('share.uploadChunk', {
+    uploadId: begin.uploadId,
+    index: 1,
+    data: SAMPLE_PNG_DATA_URL.slice(mid)
+  })
+  const commitRes = await worker.request('share.uploadCommit', { uploadId: begin.uploadId })
+  assert.equal(commitRes.ok, true)
+  assert.equal(commitRes.action, 'copy')
+  assert.equal(commitRes.tool, 'disk-fallback')
+  assert.equal(commitRes.fallback, true)
+  assert.equal(commitRes.filename, 'fallback-chunked.png')
+  assert.equal(expected.equals(await readFile(commitRes.path!)), true)
+
+  assert.equal(worker.posts.length, 2)
+  assert.equal(worker.posts[0].event, 'share.saved')
+  assert.equal(worker.posts[1].event, 'share.saved')
+  assert.equal(worker.host.callsOf('notifications.show').length, 2)
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('chunked upload supports out-of-order chunks for save and copy and rejects missing chunks', async () => {
+  tempDir = await mkdtemp(join(tmpdir(), 'orca-share-card-test-'))
+  main.__setOutputDirForTests(tempDir)
+  let copiedLen = 0
+  main.__setClipboardRunnerForTests(async (buf) => {
+    copiedLen = buf.length
+    return { ok: true, tool: 'xclip' }
+  })
+
+  const worker = await mountWorker(main)
+  const mid = Math.floor(SAMPLE_PNG_DATA_URL.length / 2)
+  const part0 = SAMPLE_PNG_DATA_URL.slice(0, mid)
+  const part1 = SAMPLE_PNG_DATA_URL.slice(mid)
+
+  // Save via out-of-order chunks
+  const saveBegin = await worker.request('share.uploadBegin', {
+    action: 'save',
+    filename: 'chunked-card.png',
+    totalChunks: 2
+  })
+  await worker.request('share.uploadChunk', { uploadId: saveBegin.uploadId, index: 1, data: part1 })
+  await assert.rejects(
+    () => worker.request('share.uploadCommit', { uploadId: saveBegin.uploadId }),
+    /Missing upload chunks/
+  )
+  await worker.request('share.uploadChunk', { uploadId: saveBegin.uploadId, index: 0, data: part0 })
+  const saveRes = await worker.request('share.uploadCommit', { uploadId: saveBegin.uploadId })
+  assert.equal(saveRes.ok, true)
+  assert.equal(saveRes.action, 'save')
+  assert.equal(saveRes.filename, 'chunked-card.png')
+  const written = await readFile(saveRes.path!)
+  assert.equal(Buffer.from(SAMPLE_PNG_BASE64, 'base64').equals(written), true)
+
+  // Copy via chunked upload
+  const copyBegin = await worker.request('share.uploadBegin', { action: 'copy', totalChunks: 2 })
+  await worker.request('share.uploadChunk', { uploadId: copyBegin.uploadId, index: 0, data: part0 })
+  await worker.request('share.uploadChunk', { uploadId: copyBegin.uploadId, index: 1, data: part1 })
+  const copyRes = await worker.request('share.uploadCommit', { uploadId: copyBegin.uploadId })
+  assert.equal(copyRes.ok, true)
+  assert.equal(copyRes.action, 'copy')
+  assert.equal(copyRes.tool, 'xclip')
+  assert.equal(copiedLen, Buffer.from(SAMPLE_PNG_BASE64, 'base64').length)
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('share.savePng rejects invalid data URL and non-PNG magic bytes', async () => {
+  tempDir = await mkdtemp(join(tmpdir(), 'orca-share-card-test-'))
+  main.__setOutputDirForTests(tempDir)
+
+  const worker = await mountWorker(main)
+
+  await assert.rejects(
+    () => worker.request('share.savePng', { dataUrl: 'data:text/plain;base64,aGVsbG8=' }),
+    /Invalid PNG data URL/
+  )
+
+  await assert.rejects(
+    () => worker.request('share.savePng', { dataUrl: 'data:image/png;base64,aGVsbG8gd29ybGQ=' }),
+    /valid PNG signature/
+  )
+
+  assert.equal(worker.posts.length, 0)
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('capTranscriptMessages truncates long messages and keeps newest turns under 750 KiB', () => {
+  const messages = Array.from({ length: 25 }, (_, i) => ({
+    id: `msg-${i}`,
+    index: i,
+    role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+    text: `${i}-`.padEnd(55_000, 'x')
+  }))
+  const res = capTranscriptMessages(messages, false)
+  assert.equal(res.limited, true)
+  assert.equal(res.messages.length > 0 && res.messages.length < messages.length, true)
+  assert.equal(res.messages[res.messages.length - 1].id, 'msg-24')
+  assert.equal(res.messages[res.messages.length - 1].text.endsWith('\n… [truncated]'), true)
+  const serializedBytes = Buffer.byteLength(JSON.stringify(res.messages), 'utf8')
+  assert.equal(serializedBytes <= 750 * 1024, true)
+})
