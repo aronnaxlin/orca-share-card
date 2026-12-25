@@ -8,7 +8,7 @@
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
-import { homedir, hostname } from 'node:os'
+import { homedir, hostname, userInfo } from 'node:os'
 import { basename, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { copyPngBufferToClipboard, detectClipboardSupport, type ClipboardRunner } from './clipboard'
@@ -65,6 +65,17 @@ function safeHostname(): string {
   } catch {
     return 'local'
   }
+}
+
+function safeUsername(): string {
+  try {
+    const name = userInfo().username
+    if (typeof name === 'string' && name.trim()) return name.trim()
+  } catch {
+    // fallback to env vars
+  }
+  const envName = process.env.USER || process.env.LOGNAME || process.env.USERNAME
+  return typeof envName === 'string' && envName.trim() ? envName.trim() : 'User'
 }
 
 function sanitizeFilename(raw: unknown): string {
@@ -216,6 +227,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     display: process.env.DISPLAY ?? process.env.WAYLAND_DISPLAY ?? null,
     platform: process.platform,
     hostname: safeHostname(),
+    username: safeUsername(),
     clipboard: detectClipboardSupport(),
     selectedEnvironment: await readSavedEnvironment(orca)
   }))

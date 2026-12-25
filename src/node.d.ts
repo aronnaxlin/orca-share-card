@@ -61,6 +61,7 @@ declare module 'node:os' {
   export function homedir(): string
   export function hostname(): string
   export function tmpdir(): string
+  export function userInfo(): { username: string }
 }
 
 declare module 'node:path' {

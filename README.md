@@ -18,7 +18,9 @@ Render local or remote paired-server Orca agent conversations into crisp `2x` sh
 - **独立明暗卡片主题 / Isolated Light & Dark cards**: 卡片本身可独立切换 `Light` / `Dark`，不受 Orca 宿主界面主题影响；面板 Chrome 自动跟随宿主主题。
 - **6 种背景与可调画框 / 6 backdrops & adjustable mat**: `None` / `Deep Sea` / `Shallow` / `Aurora` / `Ocean` / `Sunset`，画框留白 `0..96px`（步进 `4px`）。
 - **完整 Markdown 渲染 / Full Markdown support**: DOM 预览与 Canvas 导出双端一致，支持标题、粗体、斜体、行内代码（含 `` **`code`** ``）、链接、引用块、无序/有序列表、GFM 管道表格（含对齐与 `\|` 转义）、围栏代码块（软换行与语言标签）及分割线。
-- **消息轮次筛选 / Turn picker**: 折叠式勾选列表，支持 `Last 2`、`Last 4`、`All`、Shift 连选、单轮 `Only` 快捷聚焦与自定义标题。
+- **预览优先的紧凑界面 / Preview-first compact UI**: 在 ~400px 窄侧边栏中卡片预览占据 **~74%** 高度；顶部压缩为紧凑工具带（机器/会话/刷新、`Turns` 弹出勾选与 `Last 2`/`Last 4`/`All` 快捷 chip、`Chat`/`Post` 与 `Light`/`Dark` 分段、`Mat` 与 `Backdrop` 弹出控件）。
+- **真实用户与 Agent 标识 / Real username & agent labels**: 轮次列表不再笼统标注 `You/AI`，而是自动显示当前系统用户名（可在 `Options` 中自定义覆盖）以及具体 Agent 名称（如 `Claude`、`Antigravity`、`Codex`、`Pi`、`OpenCode`、`Gemini`）。
+- **精简折叠选项 / Collapsible options**: 保存路径、默认文件名模板（支持 `{preset}`/`{theme}`/`{backdrop}`/`{date}`/`{title}`）、用户显示名、卡片标题与清晰度（`1x`/`2x`/`3x` DPR）均收进默认折叠的 `Options` 区（收起仅占一行）。
 - **远程配对 Server 支持 / Remote paired-server sessions**: 顶部 `Machine` 选择器默认 `Local`，可一键切换至已配对的 Server 或输入自定义 environment 名称/ID，偏好保存在 `storage:own` 中。
 - **跨平台剪贴板与优雅降级 / Cross-platform clipboard & fallback**: 自动按 `process.platform` 分发剪贴板工具；检测不到可用工具或无图形显示环境时，自动降级为落盘 `~/Downloads`。
 
@@ -31,7 +33,7 @@ Render local or remote paired-server Orca agent conversations into crisp `2x` sh
 | 声明项 / Field | 作用 / Purpose |
 | --- | --- |
 | `execution: "trusted-worker"` | 在独立 Node.js worker 进程中安全调用内置 Orca CLI（`shell: false`、禁止参数注入、超时强杀进程树）、将 PNG 写入 `~/Downloads`，以及调用系统剪贴板工具。 |
-| `storage:own` | 在插件私有存储中持久化你上次选择的 `Machine / Environment` 名称或 ID。 |
+| `storage:own` | 在插件私有存储中持久化你上次选择的 `Machine / Environment` 名称或 ID，以及可选的自定义用户显示名。 |
 | `notifications:show` | 在 PNG 保存成功、剪贴板复制成功或触发剪贴板降级落盘时发送带插件名的系统通知。 |
 
 - **沙箱 UI 零外网请求**：`panel/index.html` 运行在隔离的 `sandboxed-ui` 帧中，不加载任何外部字体、CDN 或第三方脚本。
@@ -124,13 +126,12 @@ orca --environment <env> agent read --json --id orca_session_id:<id> --limit 100
 
 ## 导出与剪贴板 / Export & Clipboard
 
-面板底部提供三种导出动作：
+面板底部默认仅保留 **两个主按钮**（路径、文件名模板、DPR 等细节收在默认折叠的 `Options` 内）：
 
 | 按钮 / Action | 行为 / Behavior | 大小上限与细节 / Limits & Notes |
 | --- | --- | --- |
-| **Save PNG** | 静默写入本机 `~/Downloads` | 上限 `20 MiB`；超过 `48,000` chars 自动分片上传（规避 Orca 帧 IPC 64 KiB 硬上限）。 |
-| **Copy** | 写入当前运行插件那台机器的系统剪贴板 | **Linux**: 优先 `wl-copy --type image/png`（Wayland `stdin`），其次 `xclip`（X11）；<br>**macOS**: `osascript`（`read (POSIX file ...) as «class PNGf»`）；<br>**Windows**: `PowerShell -STA`（`Clipboard::SetImage`，经环境变量传临时路径）。<br>**优雅降级**: 检测不到剪贴板工具或无显示环境（如 `Can't open display`）时，自动降级为仅落盘 `~/Downloads` 并提示文件路径。 |
-| **Save As…** | 调用宿主 `orca.files.saveAs` 弹出系统保存框 | 上限 `64 MiB`，仅桌面隔离帧可用（浏览器独立预览时自动退回 `<a download>`）。 |
+| **Copy** | 写入当前运行插件那台机器的系统剪贴板 | **Linux**: 优先 `wl-copy --type image/png`（Wayland `stdin`），其次 `xclip`（X11）；<br>**macOS**: `osascript`（`read (POSIX file ...) as «class PNGf»`）；<br>**Windows**: `PowerShell -STA`（`Clipboard::SetImage`，经环境变量传临时路径）。<br>**分片与降级**: 超过 `48,000` chars 自动分片回传 worker（上限 `20 MiB`）；检测不到剪贴板工具或无显示环境（如 `Can't open display`）时，自动降级为落盘 `~/Downloads` 并在状态栏与 `Options` 中提示。 |
+| **Save As…** | 调用宿主 `orca.files.saveAs` 弹出系统保存框（由 OS 记住上次目录） | 上限 `64 MiB`，仅桌面隔离帧可用（无 `files.saveAs` 时退回 worker `share.savePng` 或浏览器 `<a download>`）。 |
 
 ---
 

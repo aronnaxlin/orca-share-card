@@ -78,6 +78,7 @@ test('share.getStatus returns outputDir, version, cliPath, platform, clipboard, 
   assert.equal(status.cliPath, '/mock/orca-ide')
   assert.equal(status.platform, process.platform)
   assert.equal(typeof status.hostname, 'string')
+  assert.equal(typeof status.username === 'string' && status.username.length > 0, true)
   assert.equal(typeof status.clipboard.available, 'boolean')
   assert.equal(status.selectedEnvironment, 'local')
   assert.deepEqual(worker.refusals, [])

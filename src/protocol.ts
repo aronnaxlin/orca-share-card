@@ -56,6 +56,7 @@ declare module 'orca' {
         display: string | null
         platform: string
         hostname: string
+        username: string
         clipboard: ShareClipboardSupport
         selectedEnvironment: string
       }

@@ -154,10 +154,44 @@ export const CARD_PALETTES = {
 
 export const SIGN_OFF_LABEL = 'orca · share-card'
 
+const AGENT_DISPLAY_NAMES = {
+  claude: 'Claude',
+  'claude-code': 'Claude',
+  codex: 'Codex',
+  antigravity: 'Antigravity',
+  agy: 'Antigravity',
+  gemini: 'Gemini',
+  pi: 'Pi',
+  opencode: 'OpenCode',
+  opencode2: 'OpenCode',
+  qoder: 'Qoder',
+  'qoder-cn': 'Qoder',
+  devin: 'Devin',
+  kimi: 'Kimi',
+  minimax: 'MiniMax',
+  grok: 'Grok',
+  cursor: 'Cursor',
+  aider: 'Aider',
+  goose: 'Goose'
+}
+
+export function formatAgentName(raw) {
+  const cleaned = String(raw || '').trim()
+  if (!cleaned) return 'Agent'
+  const lower = cleaned.toLowerCase()
+  if (AGENT_DISPLAY_NAMES[lower]) return AGENT_DISPLAY_NAMES[lower]
+  return cleaned
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ')
+}
+
 export const MOCK_CARD = {
   title: 'Orca Share Card · Markdown 全能力演示',
+  agent: 'antigravity',
   meta: {
-    name: 'Orca Agent',
+    name: 'Orca · Antigravity',
     params: ['HTML Panel', '2x PNG'],
     date: '2026-12-25'
   },

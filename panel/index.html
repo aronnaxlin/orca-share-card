@@ -8,117 +8,206 @@
   </head>
   <body>
     <main class="app">
-      <header class="panel-header">
-        <h1 class="panel-title">Share Card</h1>
-        <span class="panel-meta" id="preset-meta">360px · 2x PNG</span>
-      </header>
-
-      <div class="panel-scroll">
-        <section class="panel-section" aria-label="Conversation source">
-          <div class="source-row env-row">
-            <span class="field-tag">Machine</span>
-            <div class="select-wrap">
-              <select id="env-select" class="select-input" aria-label="Select Orca machine or paired server">
-                <option value="local">Local</option>
-                <option value="__custom__">Custom environment…</option>
-              </select>
-              <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="m6 9 6 6 6-6" />
-              </svg>
-            </div>
+      <header class="panel-toolbar" id="panel-toolbar" aria-label="Share Card controls">
+        <!-- Row 1: Machine + Session + Refresh -->
+        <div class="tb-row">
+          <div class="select-wrap env-select-wrap">
+            <select id="env-select" class="select-input compact-input" aria-label="Select Orca machine or paired server">
+              <option value="local">Local</option>
+              <option value="__custom__">Custom…</option>
+            </select>
+            <svg class="select-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m6 9 6 6 6-6" />
+            </svg>
           </div>
+          <div class="select-wrap session-select-wrap">
+            <select id="session-select" class="select-input compact-input" aria-label="Select conversation session">
+              <option value="__demo__">Sample · Markdown showcase</option>
+            </select>
+            <svg class="select-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m6 9 6 6 6-6" />
+            </svg>
+          </div>
+          <button type="button" class="icon-btn" id="refresh-sessions-btn" title="Refresh machines and sessions" aria-label="Refresh sessions">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+              <path d="M3 3v5h5" />
+              <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+              <path d="M16 16h5v5" />
+            </svg>
+          </button>
+        </div>
 
-          <div class="custom-env-row" id="custom-env-row" hidden>
+        <!-- Row 2: Turns popover trigger + quick chips -->
+        <div class="tb-row turns-row">
+          <button
+            type="button"
+            class="popover-trigger turns-trigger"
+            id="turn-popover-btn"
+            aria-expanded="false"
+            aria-controls="turns-popover"
+          >
+            <span id="turn-count-label">Turns 2/2</span>
+            <svg class="trigger-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m6 9 6 6 6-6" />
+            </svg>
+          </button>
+          <div class="quick-btns" role="group" aria-label="Quick turn selection">
+            <button type="button" class="chip-btn" id="pick-last2-btn">Last 2</button>
+            <button type="button" class="chip-btn" id="pick-last4-btn">Last 4</button>
+            <button type="button" class="chip-btn" id="pick-all-btn">All</button>
+          </div>
+        </div>
+
+        <!-- Row 3: Size + Theme + Mat popover + Backdrop popover -->
+        <div class="tb-row style-row">
+          <div class="segmented" role="group" aria-label="Card size preset">
+            <button type="button" class="seg-btn" data-preset="chat">Chat</button>
+            <button type="button" class="seg-btn" data-preset="post">Post</button>
+          </div>
+          <div class="segmented" role="group" aria-label="Card theme">
+            <button type="button" class="seg-btn" data-theme="light">Light</button>
+            <button type="button" class="seg-btn" data-theme="dark">Dark</button>
+          </div>
+          <button
+            type="button"
+            class="popover-trigger mat-trigger"
+            id="mat-popover-btn"
+            aria-expanded="false"
+            aria-controls="mat-popover"
+            title="Adjust card frame mat"
+          >
+            <span id="mat-value">Mat 16</span>
+          </button>
+          <button
+            type="button"
+            class="popover-trigger backdrop-trigger"
+            id="backdrop-popover-btn"
+            aria-expanded="false"
+            aria-controls="backdrop-popover"
+            aria-label="Choose backdrop"
+            title="Choose backdrop"
+          >
+            <span class="backdrop-dot" id="active-backdrop-dot"></span>
+          </button>
+        </div>
+
+        <!-- Popover: Custom environment selector -->
+        <div class="tb-popover" id="custom-env-popover" hidden role="dialog" aria-label="Custom environment">
+          <div class="popover-head">
+            <span class="popover-title">Custom environment</span>
+          </div>
+          <div class="custom-env-row">
             <input
               id="custom-env-input"
               type="text"
-              class="text-input"
-              placeholder="Saved environment name / ID (e.g. NUC)"
+              class="text-input compact-input"
+              placeholder="Saved env name / ID (e.g. NUC)"
               aria-label="Custom environment selector"
             />
             <button type="button" class="btn btn-secondary btn-compact" id="apply-custom-env-btn">Use</button>
           </div>
+        </div>
 
-          <div class="source-row">
-            <div class="select-wrap">
-              <select id="session-select" class="select-input" aria-label="Select conversation session">
-                <option value="__demo__">Sample · Markdown showcase</option>
-              </select>
-              <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="m6 9 6 6 6-6" />
-              </svg>
-            </div>
-            <button type="button" class="icon-btn" id="refresh-sessions-btn" title="Refresh sessions" aria-label="Refresh sessions">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
-                <path d="M3 3v5h5" />
-                <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
-                <path d="M16 16h5v5" />
-              </svg>
-            </button>
+        <!-- Popover: Turns checklist -->
+        <div class="tb-popover" id="turns-popover" hidden role="dialog" aria-label="Select conversation turns">
+          <div class="popover-head">
+            <span class="popover-title">Select turns</span>
+            <span class="popover-hint">Shift+click range</span>
           </div>
+          <div class="turn-list" id="turn-list" role="group" aria-label="Conversation turns"></div>
+        </div>
 
-          <input
-            id="card-title-input"
-            type="text"
-            class="text-input"
-            placeholder="Card title (optional)"
-            aria-label="Card title"
-          />
-
-          <div class="turn-picker-wrap" id="turn-picker-wrap">
-            <div class="turn-picker-header">
-              <button type="button" class="collapse-btn" id="turn-toggle-btn" aria-expanded="true" aria-controls="turn-list">
-                <svg class="collapse-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="m6 9 6 6 6-6" />
-                </svg>
-                <span id="turn-count-label">Turns 2/2</span>
-              </button>
-              <div class="quick-btns">
-                <button type="button" class="chip-btn" id="pick-last2-btn">Last 2</button>
-                <button type="button" class="chip-btn" id="pick-last4-btn">Last 4</button>
-                <button type="button" class="chip-btn" id="pick-all-btn">All</button>
-              </div>
-            </div>
-            <div class="turn-list" id="turn-list" role="group" aria-label="Select conversation turns"></div>
+        <!-- Popover: Mat slider -->
+        <div class="tb-popover" id="mat-popover" hidden role="dialog" aria-label="Card mat spacing">
+          <div class="popover-head">
+            <span class="popover-title">Frame mat</span>
+            <span class="popover-value" id="mat-popover-value">16px</span>
           </div>
-        </section>
-
-        <section class="panel-section" aria-label="Card appearance">
-          <div class="prop-grid">
-            <span class="prop-label">Layout</span>
-            <div class="segmented" role="group" aria-label="Card preset">
-              <button type="button" class="seg-btn" data-preset="chat">Chat</button>
-              <button type="button" class="seg-btn" data-preset="post">Post</button>
-            </div>
-
-            <span class="prop-label">Card</span>
-            <div class="segmented" role="group" aria-label="Card theme">
-              <button type="button" class="seg-btn" data-theme="light">Light</button>
-              <button type="button" class="seg-btn" data-theme="dark">Dark</button>
-            </div>
-
-            <label class="prop-label" for="mat-slider">Mat</label>
-            <div class="slider-wrap">
-              <input id="mat-slider" type="range" min="0" max="96" step="4" value="16" />
-              <span class="mat-value" id="mat-value">16px</span>
-            </div>
-
-            <span class="prop-label">Backdrop</span>
-            <div class="swatch-row" id="backdrop-swatches" role="group" aria-label="Backdrop"></div>
+          <div class="slider-wrap">
+            <input id="mat-slider" type="range" min="0" max="96" step="4" value="16" aria-label="Mat size in pixels" />
           </div>
-        </section>
+          <div class="popover-note" id="mat-popover-note" hidden>Select a backdrop to adjust mat spacing.</div>
+        </div>
 
-        <section class="preview-stage" id="preview-stage" aria-label="Card preview">
-          <div class="preview-scaler" id="preview-scaler"></div>
-        </section>
-      </div>
+        <!-- Popover: Backdrop swatches -->
+        <div class="tb-popover" id="backdrop-popover" hidden role="dialog" aria-label="Card backdrop">
+          <div class="popover-head">
+            <span class="popover-title">Backdrop</span>
+            <span class="popover-value" id="backdrop-popover-label">Deep Sea</span>
+          </div>
+          <div class="swatch-grid" id="backdrop-swatches" role="group" aria-label="Backdrop presets"></div>
+        </div>
+      </header>
 
+      <!-- Hero Preview Stage -->
+      <section class="preview-stage" id="preview-stage" aria-label="Card preview">
+        <div class="preview-scaler" id="preview-scaler"></div>
+      </section>
+
+      <!-- Sticky Footer: collapsed Options (1 line) + exactly 2 buttons -->
       <footer class="panel-footer">
+        <div class="options-wrap" id="options-wrap">
+          <button
+            type="button"
+            class="options-toggle"
+            id="options-toggle-btn"
+            aria-expanded="false"
+            aria-controls="options-drawer"
+          >
+            <span class="options-toggle-left">
+              <svg class="collapse-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m9 6 6 6-6 6" />
+              </svg>
+              <span>Options</span>
+            </span>
+            <span class="panel-meta" id="preset-meta">360px · 2x</span>
+          </button>
+
+          <div class="options-drawer" id="options-drawer" hidden>
+            <div class="opt-grid">
+              <label class="opt-label" for="card-title-input">Title</label>
+              <input
+                id="card-title-input"
+                type="text"
+                class="text-input compact-input"
+                placeholder="Optional card title"
+                aria-label="Card title"
+              />
+
+              <label class="opt-label" for="user-label-input">User</label>
+              <input
+                id="user-label-input"
+                type="text"
+                class="text-input compact-input"
+                placeholder="Your name"
+                aria-label="User display name"
+              />
+
+              <span class="opt-label">Quality</span>
+              <div class="segmented" role="group" aria-label="Export DPR">
+                <button type="button" class="seg-btn" data-dpr="1">1x</button>
+                <button type="button" class="seg-btn" data-dpr="2">2x</button>
+                <button type="button" class="seg-btn" data-dpr="3">3x</button>
+              </div>
+
+              <label class="opt-label" for="filename-template-input">Filename</label>
+              <input
+                id="filename-template-input"
+                type="text"
+                class="text-input compact-input"
+                value="orca-share-card-{preset}-{theme}-{backdrop}"
+                placeholder="{preset}-{theme}-{backdrop}"
+                aria-label="Default filename template"
+              />
+            </div>
+            <div class="save-info-note" id="save-info-note"></div>
+          </div>
+        </div>
+
         <div class="actions">
-          <button type="button" class="btn btn-primary" id="export-btn">Save PNG</button>
-          <button type="button" class="btn btn-secondary" id="copy-btn">Copy</button>
-          <button type="button" class="btn btn-ghost" id="save-as-btn">Save As…</button>
+          <button type="button" class="btn btn-primary" id="copy-btn">Copy</button>
+          <button type="button" class="btn btn-secondary" id="save-as-btn">Save As…</button>
         </div>
         <div class="status" id="status" role="status" aria-live="polite"></div>
       </footer>
