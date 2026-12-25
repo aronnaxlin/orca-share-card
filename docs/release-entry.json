@@ -1,0 +1,35 @@
+{
+  "ok": true,
+  "result": {
+    "path": "/data/projects/orca-share-card-plugin/orca-share-card",
+    "pluginKey": "local.share-card",
+    "entry": {
+      "version": "0.1.0",
+      "commit": "521b0171357b5d8f4a85481fefe0db5f3f257cad",
+      "contentHash": "1fb411725f1284ef569238907e33ae1f3256c357dd6ac3e3b69a97960bde3b9a",
+      "execution": "trusted-worker",
+      "minimumOrca": "1.4.248",
+      "name": "Share Card",
+      "contributes": [
+        {
+          "kind": "panels",
+          "name": "Share Card"
+        }
+      ],
+      "capabilities": [
+        "storage:own",
+        "notifications:show"
+      ],
+      "images": {
+        "icon": {
+          "path": "assets/icon.png",
+          "alt": "Share Card",
+          "sha256": "afab3e2c9f8518f4d31ffa9de79c895857baccde3f67e75c5f549c223535da92",
+          "width": 256,
+          "height": 256
+        }
+      }
+    },
+    "note": "uncommitted changes are not in this release; commit them first"
+  }
+}
