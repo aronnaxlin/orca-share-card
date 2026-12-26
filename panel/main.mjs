@@ -22,6 +22,7 @@ import {
 } from './card-design.mjs'
 import { exportShareCardPngDataUrl } from './canvas-export.mjs'
 import { parseInlineRuns, parseMarkdownBlocks } from './markdown.mjs'
+import { groupMessagesIntoExchanges, resolveActiveTurnPreset, selectExchangePresetIds } from './turns.mjs'
 
 const DEMO_SESSION_ID = '__demo__'
 const CUSTOM_ENV_OPTION = '__custom__'
@@ -29,6 +30,21 @@ const SINGLE_SHOT_CHAR_LIMIT = 48_000
 const CHUNK_CHAR_SIZE = 48_000
 const DEFAULT_FILENAME_TEMPLATE = 'orca-share-card-{preset}-{theme}-{backdrop}'
 const USER_NAME_STORAGE_KEY = 'userDisplayName'
+const SNAPSHOT_STORAGE_KEY = 'panelSnapshot'
+const PANEL_CACHE_FRESH_MS = 5_000
+const PANEL_MAX_TRANSCRIPT_CACHE = 32
+const WORKER_REQUEST_TIMEOUT_MS = 45_000
+const WORKER_TRANSIENT_CODES = new Set([
+  'unavailable',
+  'timeout',
+  'remote_runtime_unavailable',
+  'runtime_unavailable',
+  'rate_limited',
+  'connection_closed',
+  'transport_error'
+])
+const WORKER_TRANSIENT_RE =
+  /timeout|timed out|unavailable|econnreset|econnrefused|etimedout|connection closed|connection reset|disconnected|not connected|websocket|worker|reaped/i
 
 const params = new URLSearchParams(window.location.search)
 let state = normalizeState({
@@ -60,14 +76,21 @@ let activeTranscript = {
   limited: false,
   toolCount: 0
 }
-let selectedIds = new Set(activeTranscript.messages.map((m) => m.id))
+let activeTurnPreset = 'last1'
+let selectedIds = new Set(selectExchangePresetIds(activeTranscript.messages, 'last1'))
 let cardSourceMode = 'session' // 'session' | 'paste'
 
-// Active-session follow state
+// Active-session follow, request-race & panel cache state
 let autoFollow = true
 let lastFollowCheckAt = 0
+let selectInteractingUntil = 0
 let workspaceSyncTimer = null
-let syncGeneration = 0
+let autoRetryTimer = null
+let snapshotSaveTimer = null
+let loadGeneration = 0
+let hasLiveSyncResult = false
+const panelTranscriptCache = new Map()
+const panelSessionsCache = new Map()
 
 // Full-height Turn Picker sheet state
 let pickerOpen = false
@@ -97,6 +120,7 @@ const turnPopoverBtn = document.getElementById('turn-popover-btn')
 const turnCountLabelEl = document.getElementById('turn-count-label')
 const followToggleBtn = document.getElementById('follow-toggle-btn')
 const followToggleLabelEl = document.getElementById('follow-toggle-label')
+const pickLast1Btn = document.getElementById('pick-last1-btn')
 const pickLast2Btn = document.getElementById('pick-last2-btn')
 const pickLast4Btn = document.getElementById('pick-last4-btn')
 const pickAllBtn = document.getElementById('pick-all-btn')
@@ -540,23 +564,6 @@ function stripMarkdownForPreview(text) {
     .trim()
 }
 
-function groupMessagesIntoExchanges(messages) {
-  const exchanges = []
-  let current = null
-  messages.forEach((msg, idx) => {
-    if (msg.role === 'user') {
-      current = { exchangeNumber: exchanges.length + 1, items: [{ msg, idx }] }
-      exchanges.push(current)
-    } else if (current && current.items[0].msg.role === 'user') {
-      current.items.push({ msg, idx })
-    } else {
-      current = { exchangeNumber: exchanges.length + 1, items: [{ msg, idx }] }
-      exchanges.push(current)
-    }
-  })
-  return exchanges
-}
-
 function appendHighlightedText(container, text, query) {
   const cleanQuery = query.trim()
   if (!cleanQuery) {
@@ -704,6 +711,7 @@ function renderExchangeList() {
       event.stopPropagation()
       cardSourceMode = 'session'
       selectedIds = new Set(ex.items.map(({ msg }) => msg.id))
+      activeTurnPreset = resolveActiveTurnPreset(msgs, selectedIds, null)
       lastToggledIndex = ex.items[0].idx
       setPickerOpen(false)
       render()
@@ -737,12 +745,14 @@ function renderExchangeList() {
             if (shouldSelect) selectedIds.add(msgs[k].id)
             else selectedIds.delete(msgs[k].id)
           }
+          activeTurnPreset = resolveActiveTurnPreset(msgs, selectedIds, null)
           lastToggledIndex = idx
           render()
           return
         }
         if (cb.checked) selectedIds.add(msg.id)
         else selectedIds.delete(msg.id)
+        activeTurnPreset = resolveActiveTurnPreset(msgs, selectedIds, null)
         lastToggledIndex = idx
         render()
       })
@@ -887,12 +897,11 @@ async function handlePasteFromClipboard() {
   }
 }
 
-function matchesLastN(n) {
-  const msgs = activeTranscript.messages
-  if (msgs.length === 0) return false
-  const slice = msgs.slice(-n)
-  if (selectedIds.size !== slice.length) return false
-  return slice.every((m) => selectedIds.has(m.id))
+function applyTurnPreset(preset) {
+  cardSourceMode = 'session'
+  activeTurnPreset = preset
+  selectedIds = new Set(selectExchangePresetIds(activeTranscript.messages, preset))
+  render()
 }
 
 function renderTurnHeaderAndChips() {
@@ -902,15 +911,22 @@ function renderTurnHeaderAndChips() {
   if (cardSourceMode === 'paste') {
     const pastedCount = nonEmptyPasteMessages().length
     turnCountLabelEl.textContent = `Pasted · ${pastedCount}`
-    pickAllBtn.classList.remove('active')
-    pickLast2Btn.classList.remove('active')
-    pickLast4Btn.classList.remove('active')
+    for (const btn of [pickLast1Btn, pickLast2Btn, pickLast4Btn, pickAllBtn]) {
+      btn.classList.remove('active')
+      btn.setAttribute('aria-pressed', 'false')
+    }
   } else {
     turnCountLabelEl.textContent = `Turns ${picked}/${total}`
-    const isAll = total > 0 && picked === total
-    pickAllBtn.classList.toggle('active', isAll)
-    pickLast2Btn.classList.toggle('active', !isAll && matchesLastN(2))
-    pickLast4Btn.classList.toggle('active', !isAll && matchesLastN(4))
+    const activePreset = resolveActiveTurnPreset(msgs, selectedIds, activeTurnPreset)
+    const setChip = (btn, key) => {
+      const active = activePreset === key
+      btn.classList.toggle('active', active)
+      btn.setAttribute('aria-pressed', String(active))
+    }
+    setChip(pickLast1Btn, 'last1')
+    setChip(pickLast2Btn, 'last2')
+    setChip(pickLast4Btn, 'last4')
+    setChip(pickAllBtn, 'all')
   }
   renderPickerTabs()
   if (pickerOpen && pickerTab === 'session') {
@@ -1026,8 +1042,16 @@ function resolveDefaultCardTitle(metaInfo) {
   return title || ws || 'Orca Conversation'
 }
 
-function renderSessionOptions() {
-  sessionSelectEl.replaceChildren()
+let pendingSessionOptionsRender = false
+let lastRenderedSessionSig = ''
+
+function renderSessionOptions({ force = false } = {}) {
+  if (!force && Date.now() < selectInteractingUntil) {
+    pendingSessionOptionsRender = true
+    return
+  }
+  pendingSessionOptionsRender = false
+
   const baseCounts = new Map()
   for (const s of sessions) {
     const lbl = baseSessionLabel(s)
@@ -1039,9 +1063,8 @@ function renderSessionOptions() {
     agentCounts.set(key, (agentCounts.get(key) || 0) + 1)
   }
 
+  const items = []
   for (const s of sessions) {
-    const opt = document.createElement('option')
-    opt.value = s.id
     const base = baseSessionLabel(s)
     let label = base
     if ((baseCounts.get(base) || 0) > 1) {
@@ -1054,15 +1077,33 @@ function renderSessionOptions() {
         label = withAgent
       }
     }
-    opt.textContent = label
-    opt.title = `${label} · ${formatAgentName(s.agent)}`
-    sessionSelectEl.appendChild(opt)
+    items.push({
+      value: s.id,
+      label,
+      title: `${label} · ${formatAgentName(s.agent)}`
+    })
   }
-  const demoOpt = document.createElement('option')
-  demoOpt.value = DEMO_SESSION_ID
-  demoOpt.textContent = 'Sample · Markdown showcase'
-  sessionSelectEl.appendChild(demoOpt)
-  sessionSelectEl.value = activeSessionId
+  items.push({
+    value: DEMO_SESSION_ID,
+    label: 'Sample · Markdown showcase',
+    title: 'Sample · Markdown showcase'
+  })
+
+  const sig = items.map((i) => `${i.value}\0${i.label}`).join('\n')
+  if (force || sig !== lastRenderedSessionSig) {
+    sessionSelectEl.replaceChildren()
+    for (const item of items) {
+      const opt = document.createElement('option')
+      opt.value = item.value
+      opt.textContent = item.label
+      opt.title = item.title
+      sessionSelectEl.appendChild(opt)
+    }
+    lastRenderedSessionSig = sig
+  }
+  if (sessionSelectEl.value !== activeSessionId) {
+    sessionSelectEl.value = activeSessionId
+  }
 }
 
 function render() {
@@ -1289,6 +1330,223 @@ function applyStatusInfo(status) {
   }
 }
 
+let sessionsOwnerEnv = 'local'
+
+function cacheEnvKey(env) {
+  const raw = String(env || 'local').trim() || 'local'
+  if (raw === 'local') return 'local'
+  const match = environments.find(
+    (e) =>
+      e.id === raw ||
+      e.name === raw ||
+      e.runtimeId === raw ||
+      e.installationId === raw ||
+      e.pairedDeviceId === raw
+  )
+  return match ? match.id : raw
+}
+
+function panelTranscriptKey(env, sessionId) {
+  return `${cacheEnvKey(env)}::${String(sessionId || '').trim()}`
+}
+
+function getPanelTranscriptCache(env, sessionId) {
+  return panelTranscriptCache.get(panelTranscriptKey(env, sessionId)) || null
+}
+
+function setPanelTranscriptCache(env, sessionId, transcript) {
+  if (!sessionId || !transcript) return
+  const key = panelTranscriptKey(env, sessionId)
+  if (panelTranscriptCache.has(key)) panelTranscriptCache.delete(key)
+  panelTranscriptCache.set(key, { transcript, cachedAt: Date.now() })
+  while (panelTranscriptCache.size > PANEL_MAX_TRANSCRIPT_CACHE) {
+    const oldest = panelTranscriptCache.keys().next().value
+    if (oldest === undefined) break
+    panelTranscriptCache.delete(oldest)
+  }
+}
+
+function setPanelSessionsCache(env, list) {
+  if (!Array.isArray(list)) return
+  panelSessionsCache.set(cacheEnvKey(env), { sessions: list, cachedAt: Date.now() })
+}
+
+function getPanelSessionsCache(env) {
+  return panelSessionsCache.get(cacheEnvKey(env)) || null
+}
+
+function transcriptsDifferClient(a, b) {
+  if (!a || !b) return true
+  const msgsA = Array.isArray(a.messages) ? a.messages : []
+  const msgsB = Array.isArray(b.messages) ? b.messages : []
+  if (msgsA.length !== msgsB.length || (a.toolCount || 0) !== (b.toolCount || 0) || a.state !== b.state) {
+    return true
+  }
+  const lastA = msgsA[msgsA.length - 1]
+  const lastB = msgsB[msgsB.length - 1]
+  if (!lastA && !lastB) return false
+  if (!lastA || !lastB) return true
+  return lastA.id !== lastB.id || lastA.text !== lastB.text
+}
+
+function isTransientWorkerError(errOrCode, fallbackMsg = '') {
+  const code =
+    typeof errOrCode === 'string'
+      ? errOrCode.trim().toLowerCase()
+      : typeof errOrCode?.code === 'string'
+        ? errOrCode.code.trim().toLowerCase()
+        : ''
+  if (code && WORKER_TRANSIENT_CODES.has(code)) return true
+  if (
+    code === 'invalid_params' ||
+    code === 'invalid_argument' ||
+    code === 'not_found' ||
+    code === 'not_permitted' ||
+    code === 'capability_denied'
+  ) {
+    return false
+  }
+  const msg =
+    typeof errOrCode === 'string'
+      ? fallbackMsg
+      : errOrCode?.message || fallbackMsg || ''
+  return Boolean(msg && WORKER_TRANSIENT_RE.test(msg))
+}
+
+function waitMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function clearAutoRetryTimer() {
+  if (autoRetryTimer) {
+    clearTimeout(autoRetryTimer)
+    autoRetryTimer = null
+  }
+}
+
+function clearWorkspaceSyncTimer() {
+  if (workspaceSyncTimer) {
+    clearTimeout(workspaceSyncTimer)
+    workspaceSyncTimer = null
+  }
+}
+
+function scheduleAutoRetry(fn, delayMs, expectedGen) {
+  clearAutoRetryTimer()
+  autoRetryTimer = setTimeout(() => {
+    autoRetryTimer = null
+    if (loadGeneration !== expectedGen) return
+    fn()
+  }, delayMs)
+}
+
+async function requestWorkerWithRetry(
+  name,
+  input,
+  { timeoutMs = WORKER_REQUEST_TIMEOUT_MS, maxAttempts = 2, isStale } = {}
+) {
+  let lastErr = null
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    if (isStale?.()) {
+      const aborted = new Error('Stale request')
+      aborted.code = 'stale'
+      throw aborted
+    }
+    try {
+      return await window.orca.plugin.request(name, input, { timeoutMs })
+    } catch (err) {
+      lastErr = err
+      if (attempt < maxAttempts && !isStale?.() && isTransientWorkerError(err)) {
+        await waitMs(350 * 2 ** (attempt - 1))
+        continue
+      }
+      throw err
+    }
+  }
+  throw lastErr
+}
+
+function buildCompactSnapshotTranscript(transcript) {
+  if (!transcript || !Array.isArray(transcript.messages)) return null
+  const tail = transcript.messages.slice(-12).map((m) => ({
+    id: String(m.id || ''),
+    index: typeof m.index === 'number' ? m.index : 0,
+    role: m.role === 'user' ? 'user' : 'assistant',
+    text: String(m.text || '').slice(0, 3000)
+  }))
+  return {
+    sessionId: transcript.sessionId || activeSessionId,
+    environment: activeEnvironment,
+    agent: transcript.agent || activeTranscript.agent || 'agent',
+    kind: transcript.kind === 'terminal' ? 'terminal' : 'chat',
+    state: transcript.state ?? null,
+    messages: tail,
+    toolCount: transcript.toolCount || 0,
+    limited: transcript.limited === true
+  }
+}
+
+function scheduleSnapshotSave() {
+  if (!window.orca?.storage?.set) return
+  if (activeSessionId === DEMO_SESSION_ID || sessions.length === 0) return
+  if (snapshotSaveTimer) clearTimeout(snapshotSaveTimer)
+  snapshotSaveTimer = setTimeout(() => {
+    snapshotSaveTimer = null
+    const cached = getPanelTranscriptCache(activeEnvironment, activeSessionId)
+    const snapshot = {
+      savedAt: Date.now(),
+      environments: environments.slice(0, 20),
+      activeEnvironment,
+      sessions: sessions.slice(0, 40),
+      activeSessionId,
+      transcript: buildCompactSnapshotTranscript(cached?.transcript || null)
+    }
+    try {
+      if (JSON.stringify(snapshot).length > 48_000) {
+        snapshot.transcript = null
+      }
+      void window.orca.storage.set(SNAPSHOT_STORAGE_KEY, snapshot).catch(() => {})
+    } catch {
+      // storage snapshot is best-effort
+    }
+  }, 300)
+}
+
+async function hydrateSnapshotOnStartup() {
+  if (!window.orca?.storage?.get) return
+  try {
+    const snap = await window.orca.storage.get(SNAPSHOT_STORAGE_KEY)
+    if (!snap || typeof snap !== 'object') return
+    if (hasLiveSyncResult || activeSessionId !== DEMO_SESSION_ID || sessions.length > 0) return
+    if (Array.isArray(snap.environments) && snap.environments.length > 0) {
+      environments = snap.environments
+    }
+    if (typeof snap.activeEnvironment === 'string' && snap.activeEnvironment.trim()) {
+      activeEnvironment = snap.activeEnvironment.trim()
+    }
+    renderEnvironmentOptions()
+    if (Array.isArray(snap.sessions) && snap.sessions.length > 0) {
+      sessions = snap.sessions
+      sessionsOwnerEnv = cacheEnvKey(activeEnvironment)
+      setPanelSessionsCache(activeEnvironment, sessions)
+      if (
+        typeof snap.activeSessionId === 'string' &&
+        sessions.some((s) => s.id === snap.activeSessionId)
+      ) {
+        activeSessionId = snap.activeSessionId
+        if (snap.transcript && Array.isArray(snap.transcript.messages)) {
+          setPanelTranscriptCache(activeEnvironment, activeSessionId, snap.transcript)
+          applyTranscriptData(activeSessionId, snap.transcript, { preserveSelection: false })
+        }
+      }
+      renderSessionOptions()
+      render()
+    }
+  } catch {
+    // snapshot hydration is best-effort
+  }
+}
+
 function applyTranscriptData(sessionId, transcript, { preserveSelection = false } = {}) {
   const prevSessionId = activeSessionId
   activeSessionId = sessionId
@@ -1323,36 +1581,69 @@ function applyTranscriptData(sessionId, transcript, { preserveSelection = false 
   }
 
   if (prevSelected && prevSelected.size > 0) {
-    const kept = msgs.filter((m) => prevSelected.has(m.id)).map((m) => m.id)
-    if (wasSelectingTail) {
-      // Include newly arrived tail messages when user was following the tail
-      for (const m of msgs) {
-        if (!prevMsgIds.has(m.id)) kept.push(m.id)
+    if (
+      activeTurnPreset === 'last1' ||
+      activeTurnPreset === 'last2' ||
+      activeTurnPreset === 'last4' ||
+      activeTurnPreset === 'all'
+    ) {
+      selectedIds = new Set(selectExchangePresetIds(msgs, activeTurnPreset))
+    } else {
+      const kept = msgs.filter((m) => prevSelected.has(m.id)).map((m) => m.id)
+      if (wasSelectingTail) {
+        // Include newly arrived tail messages when user was following the tail
+        for (const m of msgs) {
+          if (!prevMsgIds.has(m.id)) kept.push(m.id)
+        }
+      }
+      if (kept.length > 0) {
+        selectedIds = new Set(kept)
+      } else {
+        activeTurnPreset = 'last1'
+        selectedIds = new Set(selectExchangePresetIds(msgs, 'last1'))
       }
     }
-    selectedIds = kept.length > 0 ? new Set(kept) : new Set(msgs.slice(-2).map((m) => m.id))
   } else {
-    selectedIds = new Set(msgs.slice(-2).map((m) => m.id))
+    activeTurnPreset = 'last1'
+    selectedIds = new Set(selectExchangePresetIds(msgs, 'last1'))
     expandedTurnIds.clear()
     lastToggledIndex = -1
   }
 }
 
-async function syncActive({ environment, force = false, followActive = true, silent = false } = {}) {
+async function syncActive({
+  environment,
+  force = false,
+  followActive = true,
+  silent = false,
+  preferredSessionId,
+  retryCount = 0
+} = {}) {
   if (!window.orca?.plugin?.request) return
-  const gen = ++syncGeneration
+  clearAutoRetryTimer()
+  const gen = ++loadGeneration
   refreshSessionsBtn.disabled = true
   if (!silent) {
-    setStatus(environment ? `Loading ${environment}…` : 'Syncing active session…')
+    const label = environment ? (environments.find((e) => e.id === environment)?.name || environment) : ''
+    setStatus(label ? `Loading ${label}…` : 'Syncing active session…')
   }
   try {
     const payload = { force: Boolean(force), followActive: Boolean(followActive) }
     if (environment !== undefined) payload.environment = environment
-    const res = await window.orca.plugin.request('share.syncActive', payload)
-    if (gen !== syncGeneration) return
+    if (typeof preferredSessionId === 'string' && preferredSessionId.trim()) {
+      payload.preferredSessionId = preferredSessionId.trim()
+    }
+    const res = await requestWorkerWithRetry('share.syncActive', payload, {
+      timeoutMs: WORKER_REQUEST_TIMEOUT_MS,
+      maxAttempts: 2,
+      isStale: () => gen !== loadGeneration || (followActive && !autoFollow)
+    })
+    if (gen !== loadGeneration) return
+    if (followActive && !autoFollow) return
 
+    hasLiveSyncResult = true
     applyStatusInfo(res?.status)
-    if (Array.isArray(res?.environments)) {
+    if (Array.isArray(res?.environments) && res.environments.length > 0) {
       environments = res.environments
     }
     if (typeof res?.activeEnvironment === 'string' && res.activeEnvironment.trim()) {
@@ -1360,11 +1651,55 @@ async function syncActive({ environment, force = false, followActive = true, sil
     }
     renderEnvironmentOptions()
 
-    sessions = Array.isArray(res?.sessions) ? res.sessions : []
+    const envKey = cacheEnvKey(activeEnvironment)
+    const incomingSessions = Array.isArray(res?.sessions) ? res.sessions : []
     const envLabel = resolveActiveEnvironmentLabel()
 
     if (res?.error) {
-      renderSessionOptions()
+      if (incomingSessions.length > 0) {
+        sessions = incomingSessions
+        sessionsOwnerEnv = envKey
+        setPanelSessionsCache(activeEnvironment, sessions)
+        if (res.activeSessionId && res.transcript) {
+          setPanelTranscriptCache(activeEnvironment, res.activeSessionId, res.transcript)
+          const sameSession = res.activeSessionId === activeSessionId
+          if (cardSourceMode !== 'paste' || !silent) cardSourceMode = 'session'
+          applyTranscriptData(res.activeSessionId, res.transcript, { preserveSelection: sameSession })
+        }
+        renderSessionOptions()
+        render()
+      } else if (sessionsOwnerEnv !== envKey) {
+        const cachedForEnv = getPanelSessionsCache(activeEnvironment)
+        sessions = cachedForEnv ? cachedForEnv.sessions : []
+        sessionsOwnerEnv = envKey
+        renderSessionOptions()
+        render()
+      } else {
+        // Keep existing sessions dropdown intact on transient error for the same machine
+        renderSessionOptions()
+      }
+
+      if (isTransientWorkerError(res.errorCode || '', res.error) && retryCount < 3) {
+        const delayMs = [1500, 3000, 5000][retryCount] || 5000
+        if (!silent || sessions.length === 0) {
+          setStatus(`Reconnecting to ${envLabel}…`, '')
+        }
+        scheduleAutoRetry(
+          () =>
+            void syncActive({
+              environment: followActive ? undefined : activeEnvironment,
+              force: true,
+              followActive,
+              silent: true,
+              preferredSessionId,
+              retryCount: retryCount + 1
+            }),
+          delayMs,
+          gen
+        )
+        return
+      }
+
       if (res.errorCode === 'remote_runtime_unavailable') {
         setStatus(`Server "${envLabel}" unreachable — check pairing or switch to Local.`, 'error')
       } else {
@@ -1374,7 +1709,14 @@ async function syncActive({ environment, force = false, followActive = true, sil
       return
     }
 
+    sessions = incomingSessions
+    sessionsOwnerEnv = envKey
+    if (sessions.length > 0) {
+      setPanelSessionsCache(activeEnvironment, sessions)
+    }
+
     if (res?.activeSessionId && res?.transcript) {
+      setPanelTranscriptCache(activeEnvironment, res.activeSessionId, res.transcript)
       const sameSession = res.activeSessionId === activeSessionId
       if (cardSourceMode !== 'paste' || !silent) {
         cardSourceMode = 'session'
@@ -1382,9 +1724,15 @@ async function syncActive({ environment, force = false, followActive = true, sil
       applyTranscriptData(res.activeSessionId, res.transcript, { preserveSelection: sameSession })
       renderSessionOptions()
       render()
+      scheduleSnapshotSave()
       const msgsLen = activeTranscript.messages.length
       const suffix = res.fromCache ? ' · cached' : ''
       setStatus(`${envLabel} · ${msgsLen} msgs${suffix}`, '')
+    } else if (res?.activeSessionId) {
+      // Session list succeeded, but transcript read missed transiently: load via cache + automatic retry
+      renderSessionOptions()
+      render()
+      void loadSelectedSession(res.activeSessionId, { force: false, silent })
     } else if (sessions.length === 0) {
       activeSessionId = DEMO_SESSION_ID
       renderSessionOptions()
@@ -1401,11 +1749,33 @@ async function syncActive({ environment, force = false, followActive = true, sil
       setStatus(`${sessions.length} sessions · ${envLabel}`, '')
     }
   } catch (err) {
-    if (gen !== syncGeneration) return
+    if (gen !== loadGeneration || err?.code === 'stale') return
+    if (followActive && !autoFollow) return
+    const envLabel = resolveActiveEnvironmentLabel()
+    if (isTransientWorkerError(err) && retryCount < 3) {
+      const delayMs = [1500, 3000, 5000][retryCount] || 5000
+      if (!silent || sessions.length === 0) {
+        setStatus(`Reconnecting to ${envLabel}…`, '')
+      }
+      scheduleAutoRetry(
+        () =>
+          void syncActive({
+            environment: followActive ? undefined : activeEnvironment,
+            force: true,
+            followActive,
+            silent: true,
+            preferredSessionId,
+            retryCount: retryCount + 1
+          }),
+        delayMs,
+        gen
+      )
+      return
+    }
     const msg = err?.code ? `${err.code}: ${err.message}` : err?.message || String(err)
     setStatus(`Sync failed: ${msg}`, 'error')
   } finally {
-    if (gen === syncGeneration) {
+    if (gen === loadGeneration) {
       refreshSessionsBtn.disabled = false
     }
   }
@@ -1413,26 +1783,60 @@ async function syncActive({ environment, force = false, followActive = true, sil
 
 async function applySelectedEnvironment(env) {
   const next = String(env || '').trim() || 'local'
+  clearAutoRetryTimer()
+  clearWorkspaceSyncTimer()
+  const gen = ++loadGeneration
   activeEnvironment = next
   setAutoFollow(false)
   setOpenPopover(null)
   renderEnvironmentOptions()
+
+  // Instant UI switch when this machine's sessions are already cached locally
+  const cachedSessions = getPanelSessionsCache(next)
+  if (cachedSessions && cachedSessions.sessions.length > 0) {
+    sessions = cachedSessions.sessions
+    sessionsOwnerEnv = cacheEnvKey(next)
+    const firstSid = sessions[0].id
+    const cachedTrans = getPanelTranscriptCache(next, firstSid)
+    if (cachedTrans) {
+      cardSourceMode = 'session'
+      applyTranscriptData(firstSid, cachedTrans.transcript, { preserveSelection: false })
+    }
+    renderSessionOptions()
+    render()
+  }
+
   if (window.orca?.plugin?.request) {
     try {
-      await window.orca.plugin.request('share.setEnvironment', { environment: next })
+      await requestWorkerWithRetry('share.setEnvironment', { environment: next }, {
+        timeoutMs: 10_000,
+        maxAttempts: 2,
+        isStale: () => gen !== loadGeneration
+      })
     } catch (err) {
+      if (gen !== loadGeneration || err?.code === 'stale') return
       const msg = err?.code ? `${err.code}: ${err.message}` : err?.message || String(err)
       setStatus(`Failed to save environment: ${msg}`, 'error')
       return
     }
   }
+  if (gen !== loadGeneration) return
   await syncActive({ environment: next, force: false, followActive: false })
 }
 
-async function loadSelectedSession(sessionId, { force = false } = {}) {
+async function loadSelectedSession(
+  sessionId,
+  { force = false, silent = false, preserveSelection = false, retryCount = 0 } = {}
+) {
+  clearAutoRetryTimer()
+  clearWorkspaceSyncTimer()
+  const gen = ++loadGeneration
+  const targetEnv = activeEnvironment
+  const targetEnvKey = cacheEnvKey(targetEnv)
   cardSourceMode = 'session'
   activeSessionId = sessionId
   sessionSelectEl.value = sessionId
+
   if (sessionId === DEMO_SESSION_ID) {
     activeTranscript = {
       title: MOCK_CARD.title,
@@ -1442,26 +1846,124 @@ async function loadSelectedSession(sessionId, { force = false } = {}) {
       limited: false,
       toolCount: 0
     }
-    selectedIds = new Set(activeTranscript.messages.map((m) => m.id))
+    activeTurnPreset = 'last1'
+    selectedIds = new Set(selectExchangePresetIds(activeTranscript.messages, 'last1'))
     expandedTurnIds.clear()
     lastToggledIndex = -1
     render()
     return
   }
+
   if (!window.orca?.plugin?.request) return
   const envLabel = resolveActiveEnvironmentLabel()
-  setStatus(`Loading from ${envLabel}…`)
-  try {
-    const transcript = await window.orca.plugin.request('share.readSession', {
-      sessionId,
-      limit: 100,
-      environment: activeEnvironment,
-      force: Boolean(force)
-    })
-    applyTranscriptData(sessionId, transcript, { preserveSelection: false })
+  const cached = getPanelTranscriptCache(targetEnv, sessionId)
+
+  // Instant switch: render cached transcript immediately, then revalidate silently if past fresh window
+  if (cached && !force) {
+    applyTranscriptData(sessionId, cached.transcript, { preserveSelection })
     render()
+    scheduleSnapshotSave()
+    const age = Date.now() - cached.cachedAt
+    setStatus(`${activeTranscript.messages.length} msgs · ${activeTranscript.toolCount} tools omitted`)
+    if (age < PANEL_CACHE_FRESH_MS) {
+      return
+    }
+    try {
+      const fresh = await requestWorkerWithRetry(
+        'share.readSession',
+        {
+          sessionId,
+          limit: 100,
+          environment: targetEnv,
+          force: false
+        },
+        {
+          timeoutMs: WORKER_REQUEST_TIMEOUT_MS,
+          maxAttempts: 2,
+          isStale: () =>
+            gen !== loadGeneration ||
+            cacheEnvKey(activeEnvironment) !== targetEnvKey ||
+            activeSessionId !== sessionId
+        }
+      )
+      if (
+        gen !== loadGeneration ||
+        cacheEnvKey(activeEnvironment) !== targetEnvKey ||
+        activeSessionId !== sessionId
+      ) {
+        return
+      }
+      setPanelTranscriptCache(targetEnv, sessionId, fresh)
+      if (transcriptsDifferClient(cached.transcript, fresh)) {
+        applyTranscriptData(sessionId, fresh, { preserveSelection: true })
+        render()
+        scheduleSnapshotSave()
+        setStatus(`${activeTranscript.messages.length} msgs · ${activeTranscript.toolCount} tools omitted`)
+      }
+    } catch {
+      // Already displaying cached transcript; keep it silently without disrupting the user
+    }
+    return
+  }
+
+  if (!silent) {
+    setStatus(`Loading from ${envLabel}…`)
+  }
+  try {
+    const transcript = await requestWorkerWithRetry(
+      'share.readSession',
+      {
+        sessionId,
+        limit: 100,
+        environment: targetEnv,
+        force: Boolean(force)
+      },
+      {
+        timeoutMs: WORKER_REQUEST_TIMEOUT_MS,
+        maxAttempts: 2,
+        isStale: () =>
+          gen !== loadGeneration ||
+          cacheEnvKey(activeEnvironment) !== targetEnvKey ||
+          activeSessionId !== sessionId
+      }
+    )
+    if (
+      gen !== loadGeneration ||
+      cacheEnvKey(activeEnvironment) !== targetEnvKey ||
+      activeSessionId !== sessionId
+    ) {
+      return
+    }
+    setPanelTranscriptCache(targetEnv, sessionId, transcript)
+    applyTranscriptData(sessionId, transcript, { preserveSelection })
+    render()
+    scheduleSnapshotSave()
     setStatus(`${activeTranscript.messages.length} msgs · ${activeTranscript.toolCount} tools omitted`)
   } catch (err) {
+    if (
+      gen !== loadGeneration ||
+      err?.code === 'stale' ||
+      cacheEnvKey(activeEnvironment) !== targetEnvKey ||
+      activeSessionId !== sessionId
+    ) {
+      return
+    }
+    if (isTransientWorkerError(err) && retryCount < 2) {
+      const delayMs = retryCount === 0 ? 1500 : 3000
+      setStatus(`Reconnecting to ${envLabel}…`, '')
+      scheduleAutoRetry(
+        () =>
+          void loadSelectedSession(sessionId, {
+            force: true,
+            silent: true,
+            preserveSelection,
+            retryCount: retryCount + 1
+          }),
+        delayMs,
+        gen
+      )
+      return
+    }
     const msg =
       err?.code === 'remote_runtime_unavailable'
         ? `Server "${envLabel}" unreachable — check pairing or switch to Local.`
@@ -1486,8 +1988,26 @@ async function loadSavedUserLabel() {
   }
 }
 
+// Guard macOS/desktop native <select> blur -> focus -> change sequence so window focus or background
+// refreshes never clobber or tear down an open dropdown mid-pick.
+function markSelectInteracting() {
+  selectInteractingUntil = Date.now() + 2500
+}
+for (const sel of [envSelectEl, sessionSelectEl]) {
+  sel.addEventListener('pointerdown', markSelectInteracting)
+  sel.addEventListener('mousedown', markSelectInteracting)
+  sel.addEventListener('keydown', markSelectInteracting)
+}
+sessionSelectEl.addEventListener('blur', () => {
+  selectInteractingUntil = 0
+  if (pendingSessionOptionsRender) {
+    renderSessionOptions({ force: true })
+  }
+})
+
 // --- Wire Controls ---
 envSelectEl.addEventListener('change', () => {
+  selectInteractingUntil = 0
   const chosen = envSelectEl.value
   if (chosen === CUSTOM_ENV_OPTION) {
     setOpenPopover('custom-env')
@@ -1520,21 +2040,33 @@ customEnvInputEl.addEventListener('keydown', (event) => {
 })
 
 sessionSelectEl.addEventListener('change', () => {
+  const chosen = sessionSelectEl.value
+  selectInteractingUntil = 0
   setAutoFollow(false)
-  void loadSelectedSession(sessionSelectEl.value)
+  if (pendingSessionOptionsRender) {
+    activeSessionId = chosen
+    renderSessionOptions({ force: true })
+  }
+  void loadSelectedSession(chosen)
 })
 
 refreshSessionsBtn.addEventListener('click', () => {
   if (autoFollow) {
     void syncActive({ force: true, followActive: true })
   } else {
-    void syncActive({ environment: activeEnvironment, force: true, followActive: false })
+    void syncActive({
+      environment: activeEnvironment,
+      force: true,
+      followActive: false,
+      preferredSessionId: activeSessionId !== DEMO_SESSION_ID ? activeSessionId : undefined
+    })
   }
 })
 
 followToggleBtn.addEventListener('click', () => {
   if (autoFollow) {
     setAutoFollow(false)
+    clearWorkspaceSyncTimer()
     setStatus('Auto-follow paused')
   } else {
     setAutoFollow(true)
@@ -1573,6 +2105,7 @@ pickerPickedBtn.addEventListener('click', () => {
 
 pickerClearBtn.addEventListener('click', () => {
   cardSourceMode = 'session'
+  activeTurnPreset = null
   selectedIds = new Set()
   render()
 })
@@ -1616,21 +2149,10 @@ optionsToggleBtn.addEventListener('click', () => {
   fitPreview()
 })
 
-pickAllBtn.addEventListener('click', () => {
-  cardSourceMode = 'session'
-  selectedIds = new Set(activeTranscript.messages.map((m) => m.id))
-  render()
-})
-pickLast2Btn.addEventListener('click', () => {
-  cardSourceMode = 'session'
-  selectedIds = new Set(activeTranscript.messages.slice(-2).map((m) => m.id))
-  render()
-})
-pickLast4Btn.addEventListener('click', () => {
-  cardSourceMode = 'session'
-  selectedIds = new Set(activeTranscript.messages.slice(-4).map((m) => m.id))
-  render()
-})
+pickLast1Btn.addEventListener('click', () => applyTurnPreset('last1'))
+pickLast2Btn.addEventListener('click', () => applyTurnPreset('last2'))
+pickLast4Btn.addEventListener('click', () => applyTurnPreset('last4'))
+pickAllBtn.addEventListener('click', () => applyTurnPreset('all'))
 
 document.querySelectorAll('[data-preset]').forEach((el) => {
   el.addEventListener('click', () => {
@@ -1699,7 +2221,10 @@ window.addEventListener('resize', fitPreview)
 async function followActiveOnReveal() {
   if (!window.orca?.plugin?.request || !autoFollow) return
   if (document.visibilityState === 'hidden') return
+  if (pickerOpen) return
   const now = Date.now()
+  if (now < selectInteractingUntil) return
+  if (document.activeElement === sessionSelectEl || document.activeElement === envSelectEl) return
   if (now - lastFollowCheckAt < 1000) return
   lastFollowCheckAt = now
   await syncActive({ force: false, followActive: true, silent: true })
@@ -1742,9 +2267,10 @@ window.orca?.on?.('theme', ({ colorScheme }) => {
 // Direct panel subscription to Orca's native `workspace.changed` event (instant follow while panel stays alive)
 window.orca?.on?.('workspace.changed', () => {
   if (!autoFollow || !window.orca?.plugin?.request) return
-  if (workspaceSyncTimer) clearTimeout(workspaceSyncTimer)
+  clearWorkspaceSyncTimer()
   workspaceSyncTimer = setTimeout(() => {
     workspaceSyncTimer = null
+    if (!autoFollow) return
     void syncActive({ force: false, followActive: true, silent: true })
   }, 140)
 })
@@ -1752,40 +2278,68 @@ window.orca?.on?.('workspace.changed', () => {
 // Worker push events (real-time workspace switches & background stale-while-revalidate refreshes)
 window.orca?.plugin?.on?.('share.activeChanged', (payload) => {
   if (!autoFollow || !payload) return
+  if (Date.now() < selectInteractingUntil) return
+  clearAutoRetryTimer()
+  loadGeneration += 1
+  hasLiveSyncResult = true
   if (typeof payload.environment === 'string' && payload.environment.trim()) {
     activeEnvironment = payload.environment.trim()
     renderEnvironmentOptions()
   }
   if (Array.isArray(payload.sessions)) {
     sessions = payload.sessions
+    sessionsOwnerEnv = cacheEnvKey(activeEnvironment)
+    if (sessions.length > 0) setPanelSessionsCache(activeEnvironment, sessions)
   }
   if (payload.activeSessionId && payload.transcript) {
+    setPanelTranscriptCache(activeEnvironment, payload.activeSessionId, payload.transcript)
     const sameSession = payload.activeSessionId === activeSessionId
     if (cardSourceMode !== 'paste') {
       applyTranscriptData(payload.activeSessionId, payload.transcript, { preserveSelection: sameSession })
     }
     renderSessionOptions()
     render()
+    scheduleSnapshotSave()
     const envLabel = resolveActiveEnvironmentLabel()
     setStatus(`${envLabel} · ${activeTranscript.messages.length} msgs`, '')
+  } else if (payload.activeSessionId && payload.transcriptTooLargeForPush) {
+    renderSessionOptions()
+    if (cardSourceMode !== 'paste') {
+      void loadSelectedSession(payload.activeSessionId, { force: false, silent: true })
+    }
   } else {
     renderSessionOptions()
   }
 })
 
 window.orca?.plugin?.on?.('share.sessionsUpdated', (payload) => {
-  if (!payload || payload.environment !== activeEnvironment) return
+  if (!payload || cacheEnvKey(payload.environment) !== cacheEnvKey(activeEnvironment)) return
   if (Array.isArray(payload.sessions)) {
     sessions = payload.sessions
+    sessionsOwnerEnv = cacheEnvKey(activeEnvironment)
+    if (sessions.length > 0) setPanelSessionsCache(activeEnvironment, sessions)
     renderSessionOptions()
+    scheduleSnapshotSave()
   }
 })
 
 window.orca?.plugin?.on?.('share.transcriptUpdated', (payload) => {
-  if (!payload || payload.environment !== activeEnvironment || payload.sessionId !== activeSessionId) return
-  if (cardSourceMode === 'paste' || !payload.transcript) return
+  if (
+    !payload ||
+    cacheEnvKey(payload.environment) !== cacheEnvKey(activeEnvironment) ||
+    payload.sessionId !== activeSessionId
+  ) {
+    return
+  }
+  if (cardSourceMode === 'paste') return
+  if (payload.needsFetch || !payload.transcript) {
+    void loadSelectedSession(payload.sessionId, { force: true, silent: true, preserveSelection: true })
+    return
+  }
+  setPanelTranscriptCache(activeEnvironment, payload.sessionId, payload.transcript)
   applyTranscriptData(payload.sessionId, payload.transcript, { preserveSelection: true })
   render()
+  scheduleSnapshotSave()
 })
 
 window.orca?.plugin?.on?.('share.saved', ({ path }) => {
@@ -1824,6 +2378,7 @@ window.__shareCardSetData = (cardData, options = {}) => {
   }
   if (Array.isArray(options.sessions)) {
     sessions = options.sessions
+    sessionsOwnerEnv = cacheEnvKey(activeEnvironment)
     activeSessionId = options.sessionId || DEMO_SESSION_ID
     renderSessionOptions()
   }
@@ -1848,11 +2403,21 @@ window.__shareCardSetData = (cardData, options = {}) => {
     limited: options.limited === true,
     toolCount: typeof options.toolCount === 'number' ? options.toolCount : 0
   }
-  selectedIds = new Set(
-    Array.isArray(options.selectedIds)
-      ? options.selectedIds
-      : activeTranscript.messages.map((m) => m.id)
-  )
+  if (Array.isArray(options.selectedIds)) {
+    selectedIds = new Set(options.selectedIds)
+    activeTurnPreset =
+      typeof options.turnPreset === 'string'
+        ? options.turnPreset
+        : resolveActiveTurnPreset(activeTranscript.messages, selectedIds, null)
+  } else {
+    const preset =
+      typeof options.turnPreset === 'string' &&
+      ['last1', 'last2', 'last4', 'all'].includes(options.turnPreset)
+        ? options.turnPreset
+        : 'last1'
+    activeTurnPreset = preset
+    selectedIds = new Set(selectExchangePresetIds(activeTranscript.messages, preset))
+  }
   expandedTurnIds.clear()
   lastToggledIndex = -1
   if (typeof options.pickerQuery === 'string') {
@@ -1889,5 +2454,9 @@ renderSessionOptions()
 render()
 
 if (window.orca?.plugin?.request) {
-  void Promise.all([loadSavedUserLabel(), syncActive({ force: false, followActive: true })])
+  void Promise.all([
+    loadSavedUserLabel(),
+    hydrateSnapshotOnStartup(),
+    syncActive({ force: false, followActive: true })
+  ])
 }

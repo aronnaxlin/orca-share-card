@@ -79,15 +79,25 @@ export interface ShareSyncResult {
   activeSessionId: string | null
   transcript: ShareSessionTranscript | null
   fromCache: boolean
+  stale?: boolean
   error?: string
   errorCode?: string
+  transcriptError?: string
+  transcriptErrorCode?: string
 }
 
 declare module 'orca' {
   interface PluginRequests {
     /** Coalesced bootstrap & active-session sync in one round-trip (uses Host API + worker cache). */
     'share.syncActive': {
-      input: { environment?: string; force?: boolean; followActive?: boolean } | undefined
+      input:
+        | {
+            environment?: string
+            force?: boolean
+            followActive?: boolean
+            preferredSessionId?: string
+          }
+        | undefined
       output: ShareSyncResult
     }
     /** Returns output directory, version, CLI path, platform info, clipboard support, and active environment. */
@@ -181,6 +191,7 @@ declare module 'orca' {
       sessions: ShareSessionSummary[]
       activeSessionId: string | null
       transcript: ShareSessionTranscript | null
+      transcriptTooLargeForPush?: boolean
     }
     /** Broadcast after a background stale-while-revalidate refresh updates a host's session list. */
     'share.sessionsUpdated': {
@@ -192,7 +203,8 @@ declare module 'orca' {
     'share.transcriptUpdated': {
       environment: string
       sessionId: string
-      transcript: ShareSessionTranscript
+      transcript: ShareSessionTranscript | null
+      needsFetch?: boolean
     }
     /** Broadcast after a PNG card has been written to disk. */
     'share.saved': { path: string; filename: string; bytes: number }

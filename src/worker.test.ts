@@ -6,7 +6,9 @@ import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as main from './worker'
 import {
   buildEnvironmentCliArgs,
+  canonicalizeEnvironmentSelector,
   capTranscriptMessages,
+  isTransientCliError,
   normalizeEnvironmentSelector,
   pickActiveSessionId,
   pickBestSessionId,
@@ -854,6 +856,355 @@ test('share.syncActive auto-selects paired cloud server on first-run Welcome scr
   assert.equal(res.autoSelectedEnvironment, true)
   assert.equal(res.activeSessionId, 'sess-cloud-1')
   assert.equal(res.transcript?.messages[0].text, 'Cloud welcome reply')
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('isTransientCliError and canonicalizeEnvironmentSelector classify errors and aliases accurately', () => {
+  assert.equal(isTransientCliError('remote_runtime_unavailable', 'offline'), true)
+  assert.equal(isTransientCliError('runtime_unavailable', 'busy'), true)
+  assert.equal(isTransientCliError('timeout', 'timed out'), true)
+  assert.equal(isTransientCliError(undefined, 'ECONNRESET socket hang up'), true)
+  assert.equal(isTransientCliError('invalid_argument', 'Unknown Orca server'), false)
+  assert.equal(isTransientCliError('invalid_params', 'missing id'), false)
+  assert.equal(isTransientCliError('not_found', 'session gone'), false)
+
+  const envs = [
+    {
+      id: 'local',
+      name: 'MacBook-Pro',
+      kind: 'local' as const,
+      platform: 'darwin',
+      endpoint: null,
+      runtimeId: null,
+      lastUsedAt: 0
+    },
+    {
+      id: 'env-server-1',
+      name: 'Memoh',
+      kind: 'paired' as const,
+      platform: 'linux',
+      endpoint: 'wss://memoh.example.com',
+      runtimeId: 'rt-memoh-1',
+      installationId: 'inst-memoh-1',
+      pairedDeviceId: 'dev-memoh-1',
+      lastUsedAt: 2000
+    }
+  ]
+
+  assert.deepEqual(canonicalizeEnvironmentSelector('local', envs), { environment: 'local', matched: true })
+  assert.deepEqual(canonicalizeEnvironmentSelector('Memoh', envs), {
+    environment: 'env-server-1',
+    matched: true
+  })
+  assert.deepEqual(canonicalizeEnvironmentSelector('memoh', envs), {
+    environment: 'env-server-1',
+    matched: true
+  })
+  assert.deepEqual(canonicalizeEnvironmentSelector('rt-memoh-1', envs), {
+    environment: 'env-server-1',
+    matched: true
+  })
+  assert.deepEqual(canonicalizeEnvironmentSelector('unknown-box', envs), {
+    environment: 'unknown-box',
+    matched: false
+  })
+})
+
+test('share.syncActive and share.readSession transparently retry transient remote errors and recover invalid_argument selectors', async () => {
+  main.__setRetryDelayMsForTests(0)
+  let listAttempts = 0
+  let readAttempts = 0
+  let envListCalls = 0
+  const seenReadEnvs: string[] = []
+
+  main.__setCliAdapterForTests({
+    cliPath: () => '/mock/orca-ide',
+    listEnvironments: async () => {
+      envListCalls += 1
+      return {
+        cliPath: '/mock/orca-ide',
+        localMachine: { name: 'MacBook-Pro', platform: 'darwin' },
+        detectedEnvironment: 'local',
+        environments: [
+          {
+            id: 'local',
+            name: 'MacBook-Pro',
+            kind: 'local',
+            platform: 'darwin',
+            endpoint: null,
+            runtimeId: null,
+            lastUsedAt: 0
+          },
+          {
+            id: 'env-memoh-new',
+            name: 'Memoh',
+            kind: 'paired',
+            platform: 'linux',
+            endpoint: 'wss://memoh.example.com',
+            runtimeId: 'rt-memoh-1',
+            lastUsedAt: 5000
+          }
+        ]
+      }
+    },
+    listSessions: async (environment = 'local') => {
+      listAttempts += 1
+      if (listAttempts === 1) {
+        return {
+          sessions: [],
+          environment,
+          cliPath: '/mock/orca-ide',
+          error: 'Paired server temporarily reconnecting',
+          errorCode: 'remote_runtime_unavailable'
+        }
+      }
+      return {
+        cliPath: '/mock/orca-ide',
+        environment,
+        sessions: [
+          {
+            id: 'sess-a',
+            title: 'Home Chat',
+            workspace: 'Memoh Composer',
+            agent: 'pi',
+            kind: 'chat',
+            state: 'done',
+            updatedAt: 4000,
+            preview: 'Hello'
+          },
+          {
+            id: 'sess-b',
+            title: 'Second Live Session',
+            workspace: 'orca-share-card-plugin',
+            agent: 'codex',
+            kind: 'chat',
+            state: 'done',
+            updatedAt: 3000,
+            preview: 'Ready'
+          }
+        ]
+      }
+    },
+    readSession: async (sessionId, _limit, environment = 'local') => {
+      readAttempts += 1
+      seenReadEnvs.push(environment)
+      if (sessionId === 'sess-a' && readAttempts === 1) {
+        const err = new Error('Orca CLI timed out after 12000ms') as Error & { code: string }
+        err.code = 'timeout'
+        throw err
+      }
+      if (sessionId === 'sess-b' && environment === 'rt-memoh-1') {
+        const err = new Error('Unknown Orca server in --environment rt-memoh-1') as Error & { code: string }
+        err.code = 'invalid_argument'
+        throw err
+      }
+      return {
+        sessionId,
+        environment,
+        agent: sessionId === 'sess-a' ? 'pi' : 'codex',
+        kind: 'chat',
+        state: 'done',
+        toolCount: 1,
+        limited: false,
+        messages: [
+          { id: 'msg-0', index: 0, role: 'user', text: `Prompt ${sessionId}` },
+          { id: 'msg-1', index: 1, role: 'assistant', text: `Reply ${sessionId}` }
+        ]
+      }
+    }
+  })
+
+  // workspace.list omits the focused workspace (e.g. truncated), so hostId is inferred from workspaceId prefix
+  const host = mockHost({
+    results: {
+      'workspace.readContext': {
+        workspaceId: 'runtime:rt-memoh-1::folder:bot-memoh',
+        branch: '',
+        displayName: 'Memoh Composer',
+        terminals: []
+      },
+      'workspace.list': { workspaces: [], truncated: true },
+      'agents.list': { agents: [] }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+
+  const syncRes = await worker.request('share.syncActive', { followActive: true })
+  assert.equal(syncRes.error, undefined)
+  assert.equal(syncRes.activeEnvironment, 'env-memoh-new')
+  assert.equal(syncRes.activeSessionId, 'sess-a')
+  assert.equal(syncRes.transcript?.messages[1].text, 'Reply sess-a')
+  assert.equal(listAttempts, 2)
+  assert.equal(readAttempts, 2)
+
+  // Switching to sess-b with raw runtimeId selector resolves to env-memoh-new automatically
+  const transB = await worker.request('share.readSession', {
+    sessionId: 'sess-b',
+    environment: 'rt-memoh-1'
+  })
+  assert.equal(transB.messages[1].text, 'Reply sess-b')
+  assert.equal(seenReadEnvs[seenReadEnvs.length - 1], 'env-memoh-new')
+  assert.equal(envListCalls >= 1, true)
+
+  // Force refresh with followActive=false + preferredSessionId keeps sess-b selected
+  const refreshRes = await worker.request('share.syncActive', {
+    environment: 'env-memoh-new',
+    force: true,
+    followActive: false,
+    preferredSessionId: 'sess-b'
+  })
+  assert.equal(refreshRes.activeSessionId, 'sess-b')
+  assert.equal(refreshRes.transcript?.messages[1].text, 'Reply sess-b')
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('share.syncActive preserves cached sessions on transient outage, prefetches siblings, and guards 256 KiB pushes', async () => {
+  main.__setRetryDelayMsForTests(0)
+  main.__setPrefetchInTestsForTests(true)
+  main.__setDebounceMsForTests(0)
+
+  let outage = false
+  const readCalls: string[] = []
+  const hugeText = 'x'.repeat(240 * 1024)
+
+  main.__setCliAdapterForTests({
+    cliPath: () => '/mock/orca-ide',
+    listEnvironments: async () => ({
+      cliPath: '/mock/orca-ide',
+      localMachine: { name: 'MacBook-Pro', platform: 'darwin' },
+      detectedEnvironment: 'local',
+      environments: [
+        {
+          id: 'local',
+          name: 'MacBook-Pro',
+          kind: 'local',
+          platform: 'darwin',
+          endpoint: null,
+          runtimeId: null,
+          lastUsedAt: 0
+        }
+      ]
+    }),
+    listSessions: async (environment = 'local') => {
+      if (outage) {
+        return {
+          sessions: [],
+          environment,
+          cliPath: '/mock/orca-ide',
+          error: 'temporary outage',
+          errorCode: 'remote_runtime_unavailable'
+        }
+      }
+      return {
+        cliPath: '/mock/orca-ide',
+        environment,
+        sessions: [
+          {
+            id: 'sess-1',
+            title: 'Huge Session',
+            workspace: 'repo-a',
+            agent: 'codex',
+            kind: 'chat',
+            state: 'done',
+            updatedAt: 2000,
+            preview: 'Big'
+          },
+          {
+            id: 'sess-2',
+            title: 'Sibling Session',
+            workspace: 'repo-b',
+            agent: 'pi',
+            kind: 'chat',
+            state: 'done',
+            updatedAt: 1000,
+            preview: 'Prefetched'
+          }
+        ]
+      }
+    },
+    readSession: async (sessionId, _limit, environment = 'local') => {
+      readCalls.push(sessionId)
+      if (outage) {
+        const err = new Error('temporary outage') as Error & { code: string }
+        err.code = 'remote_runtime_unavailable'
+        throw err
+      }
+      return {
+        sessionId,
+        environment,
+        agent: sessionId === 'sess-1' ? 'codex' : 'pi',
+        kind: 'chat',
+        state: 'done',
+        toolCount: 0,
+        limited: false,
+        messages: [
+          { id: 'm0', index: 0, role: 'user', text: `Ask ${sessionId}` },
+          { id: 'm1', index: 1, role: 'assistant', text: sessionId === 'sess-1' ? hugeText : 'Fast cached sibling' }
+        ]
+      }
+    }
+  })
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': {
+        workspaceId: 'wt-1',
+        branch: 'main',
+        displayName: 'repo-a',
+        terminals: []
+      },
+      'workspace.list': {
+        workspaces: [
+          { id: 'wt-1', kind: 'worktree', name: 'repo-a', path: '/tmp/repo-a', branch: 'main', hostId: 'local' }
+        ],
+        truncated: false
+      },
+      'agents.list': { agents: [] }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+
+  const first = await worker.request('share.syncActive', { followActive: true })
+  assert.equal(first.activeSessionId, 'sess-1')
+  // Wait a microtask tick for background prefetch of sess-2 to settle
+  await new Promise((r) => setTimeout(r, 15))
+  assert.equal(readCalls.includes('sess-2'), true)
+
+  // Switching to sess-2 during a complete outage still returns instantly from cache!
+  outage = true
+  const sibling = await worker.request('share.readSession', { sessionId: 'sess-2', environment: 'local' })
+  assert.equal(sibling.messages[1].text, 'Fast cached sibling')
+
+  // Force refresh during outage falls back to stale cached sessions instead of wiping dropdown
+  const staleSync = await worker.request('share.syncActive', {
+    environment: 'local',
+    force: true,
+    followActive: false
+  })
+  assert.equal(staleSync.sessions.length, 2)
+  assert.equal(staleSync.stale, true)
+
+  // workspace.changed with a >220 KiB transcript posts transcriptTooLargeForPush instead of overflowing 256 KiB
+  outage = false
+  await worker.emit('workspace.changed', {
+    context: {
+      workspaceId: 'wt-1',
+      branch: 'main',
+      displayName: 'repo-a',
+      terminals: []
+    }
+  })
+  const push = worker.posts.find((p) => p.event === 'share.activeChanged')
+  assert.equal(Boolean(push), true)
+  const payload = push?.payload as { transcript?: unknown; transcriptTooLargeForPush?: boolean }
+  assert.equal(payload.transcript, null)
+  assert.equal(payload.transcriptTooLargeForPush, true)
+
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })

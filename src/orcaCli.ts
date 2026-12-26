@@ -14,14 +14,49 @@ import type {
   ShareSessionTranscript
 } from './protocol'
 
-const DEFAULT_TIMEOUT_MS = 15_000
-const REMOTE_LIST_TIMEOUT_MS = 20_000
-const LOCAL_READ_TIMEOUT_MS = 20_000
-const REMOTE_READ_TIMEOUT_MS = 25_000
+const DEFAULT_TIMEOUT_MS = 10_000
+const REMOTE_LIST_TIMEOUT_MS = 12_000
+const LOCAL_PS_TIMEOUT_MS = 7_000
+const REMOTE_PS_TIMEOUT_MS = 9_000
+const LOCAL_READ_TIMEOUT_MS = 10_000
+const REMOTE_READ_TIMEOUT_MS = 12_000
 const DEFAULT_MAX_OUTPUT_BYTES = 8 * 1024 * 1024
 const MAX_SINGLE_MESSAGE_CHARS = 48_000
 const MAX_TRANSCRIPT_BYTES = 750 * 1024
 const MAX_ENV_SELECTOR_CHARS = 128
+
+const NON_RETRYABLE_ERROR_CODES = new Set([
+  'invalid_params',
+  'invalid_argument',
+  'not_found',
+  'not_permitted',
+  'capability_denied',
+  'consent_required',
+  'too_large',
+  'unknown_method',
+  'cancelled'
+])
+
+const RETRYABLE_ERROR_CODES = new Set([
+  'remote_runtime_unavailable',
+  'runtime_unavailable',
+  'timeout',
+  'unavailable',
+  'rate_limited',
+  'connection_closed',
+  'transport_error'
+])
+
+const TRANSIENT_ERROR_MESSAGE_RE =
+  /timeout|timed out|unavailable|econnreset|econnrefused|etimedout|epipe|ehostunreach|enetunreach|socket hang up|connection closed|connection reset|disconnected|not connected|websocket|broken pipe|invalid json|exited with code|temporar|try again/i
+
+export function isTransientCliError(errorCode?: string | null, message?: string | null): boolean {
+  const code = typeof errorCode === 'string' ? errorCode.trim().toLowerCase() : ''
+  if (code && NON_RETRYABLE_ERROR_CODES.has(code)) return false
+  if (code && RETRYABLE_ERROR_CODES.has(code)) return true
+  const msg = typeof message === 'string' ? message : ''
+  return Boolean(msg && TRANSIENT_ERROR_MESSAGE_RE.test(msg))
+}
 
 export interface OrcaCliAdapter {
   cliPath(): string | null
@@ -31,6 +66,7 @@ export interface OrcaCliAdapter {
     detectedEnvironment: string
     cliPath: string | null
     error?: string
+    errorCode?: string
   }>
   listSessions(environment?: string): Promise<{
     sessions: ShareSessionSummary[]
@@ -151,6 +187,37 @@ export function normalizeEnvironmentSelector(raw: unknown): string {
 export function buildEnvironmentCliArgs(environment: string, subcommandArgs: readonly string[]): string[] {
   const normalized = normalizeEnvironmentSelector(environment)
   return ['--environment', normalized, ...subcommandArgs]
+}
+
+/**
+ * Canonicalizes a saved/user environment selector (`local`, paired server id, name,
+ * runtimeId, installationId, or pairedDeviceId) to its authoritative CLI selector (`local` or `env.id`).
+ */
+export function canonicalizeEnvironmentSelector(
+  rawEnv: string,
+  environments: readonly ShareEnvironmentOption[]
+): { environment: string; matched: boolean } {
+  const normalized = normalizeEnvironmentSelector(rawEnv)
+  if (normalized === 'local') {
+    return { environment: 'local', matched: true }
+  }
+  const exact = environments.find(
+    (e) =>
+      e.id === normalized ||
+      e.name === normalized ||
+      e.runtimeId === normalized ||
+      e.installationId === normalized ||
+      e.pairedDeviceId === normalized
+  )
+  if (exact) {
+    return { environment: exact.id, matched: true }
+  }
+  const lower = normalized.toLowerCase()
+  const byNameCi = environments.find((e) => e.kind === 'paired' && e.name.toLowerCase() === lower)
+  if (byNameCi) {
+    return { environment: byNameCi.id, matched: true }
+  }
+  return { environment: normalized, matched: false }
 }
 
 /**
@@ -566,7 +633,12 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         localMachine: { name: localName, platform: localPlatform },
         detectedEnvironment,
         cliPath,
-        ...(envRes.ok ? {} : { error: envRes.error })
+        ...(envRes.ok
+          ? {}
+          : {
+              error: envRes.error,
+              ...(envRes.errorCode ? { errorCode: envRes.errorCode } : {})
+            })
       }
     },
 
@@ -584,6 +656,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         }
       }
       const timeoutMs = env === 'local' ? DEFAULT_TIMEOUT_MS : REMOTE_LIST_TIMEOUT_MS
+      const psTimeoutMs = env === 'local' ? LOCAL_PS_TIMEOUT_MS : REMOTE_PS_TIMEOUT_MS
       // Run `agent list` and `worktree ps` in parallel (same wall-clock RTT):
       // `agent list` is the complete session inventory; `worktree ps` enriches per-topic titles
       // (e.g. Bot "Home Chat" vs "Deploy Pipeline Check") and `isActive` fallback.
@@ -592,7 +665,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         runCliJson(
           cliPath,
           buildEnvironmentCliArgs(env, ['worktree', 'ps', '--limit', '100', '--json']),
-          timeoutMs
+          psTimeoutMs
         ).catch(() => ({ ok: false as const }))
       ])
 

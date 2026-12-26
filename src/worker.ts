@@ -14,7 +14,9 @@ import { basename, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { copyPngBufferToClipboard, detectClipboardSupport, type ClipboardRunner } from './clipboard'
 import {
+  canonicalizeEnvironmentSelector,
   createOrcaCliAdapter,
+  isTransientCliError,
   normalizeEnvironmentSelector,
   pickBestSessionId,
   resolveEnvironmentFromHostId,
@@ -31,14 +33,22 @@ import type {
 
 const PLUGIN_VERSION = '0.2.1'
 const STORAGE_ENV_KEY = 'selectedEnvironment'
+const STORAGE_ENVS_CACHE_KEY = 'cachedEnvironments'
 const MAX_PNG_BYTES = 20 * 1024 * 1024
 const MAX_BASE64_CHARS = Math.ceil((MAX_PNG_BYTES * 4) / 3) + 128
 const MAX_UPLOAD_CHUNKS = 1024
 const UPLOAD_TTL_MS = 5 * 60 * 1000
 const ENV_CACHE_TTL_MS = 60_000
 const SESSIONS_CACHE_TTL_MS = 15_000
+const SESSIONS_STALE_TTL_MS = 5 * 60_000
 const TRANSCRIPT_CACHE_TTL_MS = 8_000
-const MAX_TRANSCRIPT_CACHE = 20
+const TRANSCRIPT_STALE_TTL_MS = 5 * 60_000
+const MAX_TRANSCRIPT_CACHE = 32
+const MAX_PUSH_PAYLOAD_BYTES = 220 * 1024
+const MAX_CLI_RETRY_ATTEMPTS = 3
+const DEFAULT_RETRY_BASE_DELAY_MS = 250
+const PREFETCH_MAX_SESSIONS = 3
+const PREFETCH_CONCURRENCY = 2
 const PNG_DATA_URL_RE = /^data:image\/png;base64,([A-Za-z0-9+/=\s]+)$/
 const PNG_SIGNATURE = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
 
@@ -79,6 +89,8 @@ let testOutputDir: string | null = null
 let testCliAdapter: OrcaCliAdapter | null = null
 let testClipboardRunner: ClipboardRunner | null = null
 let eventDebounceMs = 150
+let retryBaseDelayMs = DEFAULT_RETRY_BASE_DELAY_MS
+let prefetchInTests = false
 
 let envCache: EnvCacheEntry | null = null
 let envInFlight: Promise<Awaited<ReturnType<OrcaCliAdapter['listEnvironments']>>> | null = null
@@ -109,6 +121,14 @@ export function __setDebounceMsForTests(ms: number): void {
   eventDebounceMs = ms
 }
 
+export function __setRetryDelayMsForTests(ms: number): void {
+  retryBaseDelayMs = Math.max(0, ms)
+}
+
+export function __setPrefetchInTestsForTests(enabled: boolean): void {
+  prefetchInTests = enabled
+}
+
 export function __resetCachesForTests(): void {
   envCache = null
   envInFlight = null
@@ -120,6 +140,8 @@ export function __resetCachesForTests(): void {
   lastTrackedEnv = 'local'
   lastTrackedSessionId = null
   eventDebounceMs = 150
+  retryBaseDelayMs = DEFAULT_RETRY_BASE_DELAY_MS
+  prefetchInTests = false
   if (workspaceDebounceTimer) {
     clearTimeout(workspaceDebounceTimer)
     workspaceDebounceTimer = null
@@ -301,8 +323,118 @@ function pruneStaleUploads(): void {
   }
 }
 
+function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function safePostToPanels<K extends 'share.activeChanged' | 'share.sessionsUpdated' | 'share.transcriptUpdated'>(
+  orca: OrcaWorkerApi,
+  event: K,
+  payload: Record<string, unknown>
+): void {
+  try {
+    let out: Record<string, unknown> = payload
+    const bytes = Buffer.byteLength(JSON.stringify(payload), 'utf8')
+    if (bytes > MAX_PUSH_PAYLOAD_BYTES) {
+      if (event === 'share.activeChanged') {
+        out = {
+          ...payload,
+          transcript: null,
+          transcriptTooLargeForPush: true
+        }
+      } else if (event === 'share.transcriptUpdated') {
+        out = {
+          environment: payload.environment,
+          sessionId: payload.sessionId,
+          transcript: null,
+          needsFetch: true
+        }
+      }
+    }
+    orca.panels.post(event, out as never)
+  } catch (err) {
+    orca.log(`Panel post (${event}) skipped: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
+function knownEnvironments(): readonly ShareEnvironmentOption[] {
+  return envCache?.data.environments ?? []
+}
+
+function canonicalEnvCacheKey(rawEnv: string): string {
+  const normalized = normalizeEnvironmentSelector(rawEnv)
+  if (normalized === 'local') return 'local'
+  const canonical = canonicalizeEnvironmentSelector(normalized, knownEnvironments())
+  return canonical.environment
+}
+
+/**
+ * Rewrites non-CLI aliases (runtimeId / installationId / pairedDeviceId / case-variant name)
+ * to the environment's canonical `id`, while keeping exact `id` or `name` selectors intact.
+ */
+function resolveCliEnvSelector(
+  rawEnv: string,
+  envs: readonly ShareEnvironmentOption[] = knownEnvironments()
+): string {
+  const normalized = normalizeEnvironmentSelector(rawEnv)
+  if (normalized === 'local') return 'local'
+  const directIdOrName = envs.find((e) => e.id === normalized || e.name === normalized)
+  if (directIdOrName) return normalized
+  const canonical = canonicalizeEnvironmentSelector(normalized, envs)
+  return canonical.matched ? canonical.environment : normalized
+}
+
+async function readPersistedEnvironments(orca: OrcaWorkerApi): Promise<ShareEnvironmentOption[]> {
+  try {
+    const raw = await orca.storage.get(STORAGE_ENVS_CACHE_KEY)
+    if (!Array.isArray(raw)) return []
+    const valid: ShareEnvironmentOption[] = []
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue
+      const obj = item as Record<string, unknown>
+      if (typeof obj.id !== 'string' || !obj.id.trim() || typeof obj.name !== 'string') continue
+      valid.push({
+        id: obj.id.trim(),
+        name: obj.name.trim() || obj.id.trim(),
+        kind: obj.kind === 'paired' ? 'paired' : 'local',
+        platform: typeof obj.platform === 'string' ? obj.platform : null,
+        endpoint: typeof obj.endpoint === 'string' ? obj.endpoint : null,
+        runtimeId: typeof obj.runtimeId === 'string' ? obj.runtimeId : null,
+        installationId: typeof obj.installationId === 'string' ? obj.installationId : null,
+        pairedDeviceId: typeof obj.pairedDeviceId === 'string' ? obj.pairedDeviceId : null,
+        lastUsedAt: typeof obj.lastUsedAt === 'number' ? obj.lastUsedAt : 0
+      })
+    }
+    return valid
+  } catch {
+    return []
+  }
+}
+
+function writePersistedEnvironments(orca: OrcaWorkerApi, environments: readonly ShareEnvironmentOption[]): void {
+  const paired = environments.filter((e) => e.kind === 'paired')
+  if (paired.length === 0) return
+  void orca.storage
+    .set(
+      STORAGE_ENVS_CACHE_KEY,
+      paired.map((e) => ({
+        id: e.id,
+        name: e.name,
+        kind: e.kind,
+        platform: e.platform,
+        endpoint: e.endpoint,
+        runtimeId: e.runtimeId,
+        installationId: e.installationId ?? null,
+        pairedDeviceId: e.pairedDeviceId ?? null,
+        lastUsedAt: e.lastUsedAt
+      }))
+    )
+    .catch(() => {})
+}
+
 function transcriptKey(env: string, sessionId: string): string {
-  return `${env}::${sessionId.trim()}`
+  return `${canonicalEnvCacheKey(env)}::${sessionId.trim()}`
 }
 
 function setTranscriptCache(env: string, sessionId: string, transcript: ShareSessionTranscript): void {
@@ -338,6 +470,7 @@ function sessionsDiffer(a: readonly ShareSessionSummary[], b: readonly ShareSess
 }
 
 async function getEnvironmentsCached(
+  orca: OrcaWorkerApi,
   cli: OrcaCliAdapter,
   force = false
 ): Promise<Awaited<ReturnType<OrcaCliAdapter['listEnvironments']>>> {
@@ -345,66 +478,231 @@ async function getEnvironmentsCached(
     return envCache.data
   }
   if (!force && envInFlight) return envInFlight
-  const p = cli
-    .listEnvironments()
-    .then((data) => {
-      if (!data.error) {
-        envCache = { data, fetchedAt: Date.now() }
+  const p = (async () => {
+    let lastData: Awaited<ReturnType<OrcaCliAdapter['listEnvironments']>> | null = null
+    for (let attempt = 1; attempt <= MAX_CLI_RETRY_ATTEMPTS; attempt += 1) {
+      try {
+        const data = await cli.listEnvironments()
+        lastData = data
+        if (!data.error) {
+          envCache = { data, fetchedAt: Date.now() }
+          if (!testCliAdapter) {
+            writePersistedEnvironments(orca, data.environments)
+          }
+          return data
+        }
+        if (attempt < MAX_CLI_RETRY_ATTEMPTS && isTransientCliError(data.errorCode, data.error)) {
+          await sleepMs(retryBaseDelayMs * 2 ** (attempt - 1))
+          continue
+        }
+        break
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        const code = (err as { code?: string } | null)?.code
+        if (attempt < MAX_CLI_RETRY_ATTEMPTS && isTransientCliError(code, msg)) {
+          await sleepMs(retryBaseDelayMs * 2 ** (attempt - 1))
+          continue
+        }
+        lastData = {
+          environments: [
+            {
+              id: 'local',
+              name: safeHostname(),
+              kind: 'local',
+              platform: process.platform,
+              endpoint: null,
+              runtimeId: null,
+              lastUsedAt: 0
+            }
+          ],
+          localMachine: { name: safeHostname(), platform: process.platform },
+          detectedEnvironment: 'local',
+          cliPath: cli.cliPath(),
+          error: msg,
+          ...(code ? { errorCode: code } : {})
+        }
+        break
       }
-      return data
-    })
-    .finally(() => {
-      if (envInFlight === p) envInFlight = null
-    })
+    }
+
+    // Preserve previous good in-memory cache or persisted paired list if live probe failed transiently
+    if (envCache && envCache.data.environments.length > 0) {
+      return envCache.data
+    }
+    const persistedPaired = await readPersistedEnvironments(orca)
+    if (persistedPaired.length > 0 && lastData) {
+      const localOnly = lastData.environments.filter((e) => e.kind === 'local')
+      const merged = [...localOnly, ...persistedPaired]
+      return {
+        ...lastData,
+        environments: merged
+      }
+    }
+    return lastData!
+  })().finally(() => {
+    if (envInFlight === p) envInFlight = null
+  })
   envInFlight = p
   return p
 }
 
 async function fetchSessionsFresh(
+  orca: OrcaWorkerApi,
   cli: OrcaCliAdapter,
-  env: string
+  rawEnv: string
 ): Promise<Awaited<ReturnType<OrcaCliAdapter['listSessions']>>> {
-  const existing = sessionsInFlight.get(env)
+  const initialEnv = resolveCliEnvSelector(rawEnv)
+  const cacheKey = canonicalEnvCacheKey(initialEnv)
+  const existing = sessionsInFlight.get(cacheKey)
   if (existing) return existing
-  const p = cli
-    .listSessions(env)
-    .then((res) => {
+
+  const p = (async () => {
+    let currentEnv = initialEnv
+    let envRefreshed = false
+    let lastRes: Awaited<ReturnType<OrcaCliAdapter['listSessions']>> | null = null
+
+    for (let attempt = 1; attempt <= MAX_CLI_RETRY_ATTEMPTS; attempt += 1) {
+      let res: Awaited<ReturnType<OrcaCliAdapter['listSessions']>>
+      try {
+        res = await cli.listSessions(currentEnv)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        const code = (err as { code?: string } | null)?.code
+        res = {
+          sessions: [],
+          environment: currentEnv,
+          cliPath: cli.cliPath(),
+          error: msg,
+          ...(code ? { errorCode: code } : {})
+        }
+      }
+      lastRes = res
+
       if (!res.error) {
-        sessionsCache.set(env, {
+        const finalKey = canonicalEnvCacheKey(res.environment || currentEnv)
+        sessionsCache.set(finalKey, {
           sessions: res.sessions,
           cliPath: res.cliPath,
           fetchedAt: Date.now()
         })
+        return res
       }
-      return res
-    })
-    .finally(() => {
-      if (sessionsInFlight.get(env) === p) sessionsInFlight.delete(env)
-    })
-  sessionsInFlight.set(env, p)
+
+      // If CLI rejected the --environment selector (e.g. stale runtimeId/name after re-pair),
+      // force-refresh paired environments once and retry with the canonical environment id.
+      if (!envRefreshed && currentEnv !== 'local' && res.errorCode === 'invalid_argument') {
+        envRefreshed = true
+        const envInfo = await getEnvironmentsCached(orca, cli, true)
+        const resolved = canonicalizeEnvironmentSelector(currentEnv, envInfo.environments)
+        if (resolved.matched && resolved.environment !== currentEnv) {
+          currentEnv = resolved.environment
+          continue
+        }
+      }
+
+      if (attempt < MAX_CLI_RETRY_ATTEMPTS && isTransientCliError(res.errorCode, res.error)) {
+        await sleepMs(retryBaseDelayMs * 2 ** (attempt - 1))
+        continue
+      }
+      break
+    }
+
+    return lastRes!
+  })().finally(() => {
+    if (sessionsInFlight.get(cacheKey) === p) sessionsInFlight.delete(cacheKey)
+  })
+  sessionsInFlight.set(cacheKey, p)
   return p
 }
 
 async function fetchTranscriptFresh(
+  orca: OrcaWorkerApi,
   cli: OrcaCliAdapter,
-  env: string,
+  rawEnv: string,
   sessionId: string,
   limit = 100
 ): Promise<ShareSessionTranscript> {
-  const key = transcriptKey(env, sessionId)
+  const initialEnv = resolveCliEnvSelector(rawEnv)
+  const key = transcriptKey(initialEnv, sessionId)
   const existing = transcriptInFlight.get(key)
   if (existing) return existing
-  const p = cli
-    .readSession(sessionId, limit, env)
-    .then((transcript) => {
-      setTranscriptCache(env, sessionId, transcript)
-      return transcript
-    })
-    .finally(() => {
-      if (transcriptInFlight.get(key) === p) transcriptInFlight.delete(key)
-    })
+
+  const p = (async () => {
+    let currentEnv = initialEnv
+    let envRefreshed = false
+    let lastErr: unknown = null
+
+    for (let attempt = 1; attempt <= MAX_CLI_RETRY_ATTEMPTS; attempt += 1) {
+      try {
+        const transcript = await cli.readSession(sessionId, limit, currentEnv)
+        setTranscriptCache(currentEnv, sessionId, transcript)
+        return transcript
+      } catch (err) {
+        lastErr = err
+        const msg = err instanceof Error ? err.message : String(err)
+        const code = (err as { code?: string } | null)?.code
+
+        if (!envRefreshed && currentEnv !== 'local' && code === 'invalid_argument') {
+          envRefreshed = true
+          const envInfo = await getEnvironmentsCached(orca, cli, true)
+          const resolved = canonicalizeEnvironmentSelector(currentEnv, envInfo.environments)
+          if (resolved.matched && resolved.environment !== currentEnv) {
+            currentEnv = resolved.environment
+            continue
+          }
+        }
+
+        if (attempt < MAX_CLI_RETRY_ATTEMPTS && isTransientCliError(code, msg)) {
+          await sleepMs(retryBaseDelayMs * 2 ** (attempt - 1))
+          continue
+        }
+        throw err
+      }
+    }
+
+    throw lastErr
+  })().finally(() => {
+    if (transcriptInFlight.get(key) === p) transcriptInFlight.delete(key)
+  })
   transcriptInFlight.set(key, p)
   return p
+}
+
+function prefetchRecentSessions(
+  orca: OrcaWorkerApi,
+  cli: OrcaCliAdapter,
+  env: string,
+  sessions: readonly ShareSessionSummary[],
+  activeSessionId: string | null
+): void {
+  if (testCliAdapter && !prefetchInTests) return
+  const now = Date.now()
+  const targets = sessions
+    .filter((s) => s.id !== activeSessionId)
+    .filter((s) => {
+      const hit = transcriptCache.get(transcriptKey(env, s.id))
+      return !hit || now - hit.fetchedAt >= TRANSCRIPT_CACHE_TTL_MS
+    })
+    .slice(0, PREFETCH_MAX_SESSIONS)
+
+  if (targets.length === 0) return
+
+  let cursor = 0
+  const runWorker = async () => {
+    while (cursor < targets.length) {
+      const next = targets[cursor]
+      cursor += 1
+      try {
+        await fetchTranscriptFresh(orca, cli, env, next.id, 100)
+      } catch {
+        // Silent background warm-up; ignore errors
+      }
+    }
+  }
+  const count = Math.min(PREFETCH_CONCURRENCY, targets.length)
+  for (let i = 0; i < count; i += 1) {
+    void runWorker()
+  }
 }
 
 async function readFocusedHostContext(orca: OrcaWorkerApi): Promise<FocusedHostContext | null> {
@@ -452,6 +750,16 @@ async function readFocusedHostContext(orca: OrcaWorkerApi): Promise<FocusedHostC
     }
   }
 
+  // Fallback: infer hostId directly from workspaceId prefix when workspace.list missed/truncated it.
+  if (!hostId && workspaceId) {
+    if (workspaceId.startsWith('runtime:')) {
+      const sep = workspaceId.indexOf('::')
+      hostId = sep > 0 ? workspaceId.slice(0, sep) : workspaceId
+    } else if (workspaceId.startsWith('ssh:')) {
+      hostId = 'local'
+    }
+  }
+
   const agents = Array.isArray(agentsRes?.agents) ? agentsRes.agents : []
   const sortedAgents = [...agents].sort((a, b) => {
     const aWorking = a.state === 'working' ? 1 : 0
@@ -489,14 +797,18 @@ function buildStatus(cli: OrcaCliAdapter, selectedEnvironment: string): ShareSta
 async function performSyncActive(
   orca: OrcaWorkerApi,
   cli: OrcaCliAdapter,
-  opts: { environment?: string; force?: boolean; followActive?: boolean } = {}
+  opts: { environment?: string; force?: boolean; followActive?: boolean; preferredSessionId?: string } = {}
 ): Promise<ShareSyncResult> {
   const force = opts.force === true
   const followActive = opts.followActive !== false
+  const preferredSessionId =
+    typeof opts.preferredSessionId === 'string' && opts.preferredSessionId.trim()
+      ? opts.preferredSessionId.trim()
+      : null
 
   const [hostCtx, envInfoInitial, savedEnvRaw] = await Promise.all([
     followActive ? readFocusedHostContext(orca) : Promise.resolve(null),
-    getEnvironmentsCached(cli, force),
+    getEnvironmentsCached(orca, cli, force),
     readSavedEnvironmentRaw(orca)
   ])
 
@@ -506,12 +818,12 @@ async function performSyncActive(
   let autoSelectedEnvironment = false
 
   if (opts.environment !== undefined) {
-    targetEnv = normalizeEnvironmentSelector(opts.environment)
+    targetEnv = resolveCliEnvSelector(opts.environment, environments)
   } else if (followActive && hostCtx?.hostId) {
     let resolved = resolveEnvironmentFromHostId(hostCtx.hostId, environments)
     if (!resolved.matchedKnown && hostCtx.hostId.startsWith('runtime:') && !force) {
       // Paired list may have updated since worker startup; refresh once.
-      envInfo = await getEnvironmentsCached(cli, true)
+      envInfo = await getEnvironmentsCached(orca, cli, true)
       environments = envInfo.environments
       resolved = resolveEnvironmentFromHostId(hostCtx.hostId, environments)
     }
@@ -519,6 +831,8 @@ async function performSyncActive(
       targetEnv = resolved.environment
       autoSelectedEnvironment = true
     }
+  } else {
+    targetEnv = resolveCliEnvSelector(targetEnv, environments)
   }
 
   const activeWorkspace: ShareActiveWorkspace | null = hostCtx
@@ -540,46 +854,60 @@ async function performSyncActive(
       }
     : null
 
-  // Check warm cache fast path first (instant switch between recently viewed cloud workspaces)
-  const cachedSessEntry = !force ? sessionsCache.get(targetEnv) : undefined
+  const envCacheKey = canonicalEnvCacheKey(targetEnv)
+  const cachedSessEntry = !force ? sessionsCache.get(envCacheKey) : undefined
+  const cachedPreferred =
+    !followActive &&
+    preferredSessionId &&
+    cachedSessEntry?.sessions.some((s) => s.id === preferredSessionId)
+      ? preferredSessionId
+      : null
   const cachedMatchedId = cachedSessEntry
-    ? pickBestSessionId(cachedSessEntry.sessions, matchTarget) ||
+    ? cachedPreferred ||
+      pickBestSessionId(cachedSessEntry.sessions, matchTarget) ||
       chooseFallbackSessionId(cachedSessEntry.sessions)
     : null
-  const speculativeSessionId = hostCtx?.agentSessionIds[0] || cachedMatchedId
+  const speculativeSessionId =
+    (!followActive && preferredSessionId) || hostCtx?.agentSessionIds[0] || cachedMatchedId
 
   const cachedTransEntry =
     !force && speculativeSessionId
       ? transcriptCache.get(transcriptKey(targetEnv, speculativeSessionId))
       : undefined
 
+  // Warm cache fast path (instant switch between recently viewed local or cloud workspaces)
   if (cachedSessEntry && cachedTransEntry && speculativeSessionId) {
     const sessAge = Date.now() - cachedSessEntry.fetchedAt
     const transAge = Date.now() - cachedTransEntry.fetchedAt
-    if (sessAge < SESSIONS_CACHE_TTL_MS * 4 && transAge < TRANSCRIPT_CACHE_TTL_MS * 6) {
+    if (sessAge < SESSIONS_STALE_TTL_MS && transAge < TRANSCRIPT_STALE_TTL_MS) {
       lastTrackedEnv = targetEnv
       lastTrackedSessionId = speculativeSessionId
 
-      // Trigger silent background revalidation if cache is past fresh window
+      // Silent background SWR revalidation if cache is past fresh window
       if (sessAge >= SESSIONS_CACHE_TTL_MS || transAge >= TRANSCRIPT_CACHE_TTL_MS) {
         const bgEnv = targetEnv
         const bgSid = speculativeSessionId
         const prevSessions = cachedSessEntry.sessions
         const prevTranscript = cachedTransEntry.transcript
         void Promise.all([
-          fetchSessionsFresh(cli, bgEnv).catch(() => null),
-          fetchTranscriptFresh(cli, bgEnv, bgSid, 100).catch(() => null)
+          fetchSessionsFresh(orca, cli, bgEnv).catch(() => null),
+          fetchTranscriptFresh(orca, cli, bgEnv, bgSid, 100).catch(() => null)
         ]).then(([freshSess, freshTrans]) => {
           if (freshSess && !freshSess.error && sessionsDiffer(prevSessions, freshSess.sessions)) {
-            const nextActive = pickBestSessionId(freshSess.sessions, matchTarget) || bgSid
-            orca.panels.post('share.sessionsUpdated', {
+            const nextActive =
+              (!followActive && preferredSessionId && freshSess.sessions.some((s) => s.id === preferredSessionId)
+                ? preferredSessionId
+                : null) ||
+              pickBestSessionId(freshSess.sessions, matchTarget) ||
+              bgSid
+            safePostToPanels(orca, 'share.sessionsUpdated', {
               environment: bgEnv,
               sessions: freshSess.sessions,
               activeSessionId: nextActive
             })
           }
           if (freshTrans && transcriptsDiffer(prevTranscript, freshTrans)) {
-            orca.panels.post('share.transcriptUpdated', {
+            safePostToPanels(orca, 'share.transcriptUpdated', {
               environment: bgEnv,
               sessionId: bgSid,
               transcript: freshTrans
@@ -597,24 +925,38 @@ async function performSyncActive(
         sessions: cachedSessEntry.sessions,
         activeSessionId: speculativeSessionId,
         transcript: cachedTransEntry.transcript,
-        fromCache: true
+        fromCache: true,
+        ...(sessAge >= SESSIONS_CACHE_TTL_MS || transAge >= TRANSCRIPT_CACHE_TTL_MS ? { stale: true } : {})
       }
     }
   }
 
-  // Parallel fast path: if we already know candidate sessionId, run agent list + agent read together (1 WAN RTT)
+  // Parallel fast path: reuse fresh session list when available, otherwise run list + speculative read together
   let sessionsRes: Awaited<ReturnType<OrcaCliAdapter['listSessions']>>
   let prefetchedTranscript: ShareSessionTranscript | null = null
+  const sessionsCacheFresh =
+    Boolean(cachedSessEntry) && Date.now() - cachedSessEntry!.fetchedAt < SESSIONS_CACHE_TTL_MS
 
-  if (speculativeSessionId) {
+  if (sessionsCacheFresh && cachedSessEntry) {
+    sessionsRes = {
+      sessions: cachedSessEntry.sessions,
+      environment: targetEnv,
+      cliPath: cachedSessEntry.cliPath
+    }
+    if (speculativeSessionId) {
+      prefetchedTranscript = await fetchTranscriptFresh(orca, cli, targetEnv, speculativeSessionId, 100).catch(
+        () => null
+      )
+    }
+  } else if (speculativeSessionId) {
     const [sRes, tRes] = await Promise.all([
-      fetchSessionsFresh(cli, targetEnv),
-      fetchTranscriptFresh(cli, targetEnv, speculativeSessionId, 100).catch(() => null)
+      fetchSessionsFresh(orca, cli, targetEnv),
+      fetchTranscriptFresh(orca, cli, targetEnv, speculativeSessionId, 100).catch(() => null)
     ])
     sessionsRes = sRes
     prefetchedTranscript = tRes
   } else {
-    sessionsRes = await fetchSessionsFresh(cli, targetEnv)
+    sessionsRes = await fetchSessionsFresh(orca, cli, targetEnv)
   }
 
   // Mac first-run convenience: on Welcome screen (no focused workspace), no saved preference,
@@ -631,12 +973,42 @@ async function performSyncActive(
     if (firstPaired) {
       targetEnv = firstPaired.id
       autoSelectedEnvironment = true
-      sessionsRes = await fetchSessionsFresh(cli, targetEnv)
+      sessionsRes = await fetchSessionsFresh(orca, cli, targetEnv)
       prefetchedTranscript = null
     }
   }
 
   if (sessionsRes.error) {
+    // Graceful stale fallback: never wipe a previously cached session list on transient remote hiccup
+    const staleSessions = sessionsCache.get(canonicalEnvCacheKey(targetEnv))
+    if (staleSessions && staleSessions.sessions.length > 0) {
+      const staleActiveId =
+        (!followActive &&
+        preferredSessionId &&
+        staleSessions.sessions.some((s) => s.id === preferredSessionId)
+          ? preferredSessionId
+          : null) ||
+        pickBestSessionId(staleSessions.sessions, matchTarget) ||
+        chooseFallbackSessionId(staleSessions.sessions)
+      const staleTrans = staleActiveId
+        ? transcriptCache.get(transcriptKey(targetEnv, staleActiveId))?.transcript ?? null
+        : null
+      return {
+        status: buildStatus(cli, savedEnvRaw ?? 'local'),
+        environments,
+        activeEnvironment: targetEnv,
+        autoSelectedEnvironment,
+        activeWorkspace,
+        sessions: staleSessions.sessions,
+        activeSessionId: staleActiveId,
+        transcript: staleTrans,
+        fromCache: true,
+        stale: true,
+        error: sessionsRes.error,
+        ...(sessionsRes.errorCode ? { errorCode: sessionsRes.errorCode } : {})
+      }
+    }
+
     return {
       status: buildStatus(cli, savedEnvRaw ?? 'local'),
       environments,
@@ -654,13 +1026,21 @@ async function performSyncActive(
 
   const sessions = sessionsRes.sessions
   const activeSessionId =
+    (!followActive && preferredSessionId && sessions.some((s) => s.id === preferredSessionId)
+      ? preferredSessionId
+      : null) ||
     pickBestSessionId(sessions, matchTarget) ||
+    (preferredSessionId && sessions.some((s) => s.id === preferredSessionId) ? preferredSessionId : null) ||
     (sessionsRes.activeSessionId && sessions.some((s) => s.id === sessionsRes.activeSessionId)
       ? sessionsRes.activeSessionId
       : null) ||
     chooseFallbackSessionId(sessions)
 
   let transcript: ShareSessionTranscript | null = null
+  let transcriptError: string | undefined
+  let transcriptErrorCode: string | undefined
+  let usedStaleTranscript = false
+
   if (activeSessionId) {
     if (prefetchedTranscript && prefetchedTranscript.sessionId === activeSessionId) {
       transcript = prefetchedTranscript
@@ -672,15 +1052,27 @@ async function performSyncActive(
     }
     if (!transcript) {
       try {
-        transcript = await fetchTranscriptFresh(cli, targetEnv, activeSessionId, 100)
-      } catch {
-        transcript = null
+        transcript = await fetchTranscriptFresh(orca, cli, targetEnv, activeSessionId, 100)
+      } catch (err) {
+        const staleHit = transcriptCache.get(transcriptKey(targetEnv, activeSessionId))
+        if (staleHit) {
+          transcript = staleHit.transcript
+          usedStaleTranscript = true
+        } else {
+          transcript = null
+          transcriptError = err instanceof Error ? err.message : String(err)
+          const code = (err as { code?: string } | null)?.code
+          if (typeof code === 'string' && code) transcriptErrorCode = code
+        }
       }
     }
   }
 
   lastTrackedEnv = targetEnv
   lastTrackedSessionId = activeSessionId
+
+  // Silently warm up the next few recent sessions so switching dropdown entries is instant
+  prefetchRecentSessions(orca, cli, targetEnv, sessions, activeSessionId)
 
   return {
     status: buildStatus(cli, savedEnvRaw ?? 'local'),
@@ -691,7 +1083,10 @@ async function performSyncActive(
     sessions,
     activeSessionId,
     transcript,
-    fromCache: false
+    fromCache: usedStaleTranscript,
+    ...(usedStaleTranscript ? { stale: true } : {}),
+    ...(transcriptError ? { transcriptError } : {}),
+    ...(transcriptErrorCode ? { transcriptErrorCode } : {})
   }
 }
 
@@ -700,7 +1095,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // Silently pre-warm paired environment list at worker startup (skip in unit tests to keep tests hermetic)
   if (!testCliAdapter) {
-    void getEnvironmentsCached(cli, false).catch(() => {})
+    void getEnvironmentsCached(orca, cli, false).catch(() => {})
   }
 
   // Real-time workspace change push: instantly follows local OR paired cloud server workspaces
@@ -711,7 +1106,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       try {
         const res = await performSyncActive(orca, cli, { followActive: true })
         if (!res.error) {
-          orca.panels.post('share.activeChanged', {
+          safePostToPanels(orca, 'share.activeChanged', {
             environment: res.activeEnvironment,
             activeWorkspace: res.activeWorkspace,
             sessions: res.sessions,
@@ -743,9 +1138,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     const run = async () => {
       try {
         const prev = transcriptCache.get(transcriptKey(env, sid))?.transcript
-        const fresh = await fetchTranscriptFresh(cli, env, sid, 100)
+        const fresh = await fetchTranscriptFresh(orca, cli, env, sid, 100)
         if (!prev || transcriptsDiffer(prev, fresh)) {
-          orca.panels.post('share.transcriptUpdated', {
+          safePostToPanels(orca, 'share.transcriptUpdated', {
             environment: env,
             sessionId: sid,
             transcript: fresh
@@ -768,7 +1163,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     return await performSyncActive(orca, cli, {
       environment: input?.environment,
       force: input?.force === true,
-      followActive: input?.followActive !== false
+      followActive: input?.followActive !== false,
+      preferredSessionId: input?.preferredSessionId
     })
   })
 
@@ -779,7 +1175,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('share.listEnvironments', async (input) => {
     const [info, selectedEnvironment] = await Promise.all([
-      getEnvironmentsCached(cli, input?.force === true),
+      getEnvironmentsCached(orca, cli, input?.force === true),
       readSavedEnvironment(orca)
     ])
     return {
@@ -796,14 +1192,17 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('share.listSessions', async (input) => {
-    const env =
+    const rawEnv =
       input?.environment !== undefined
         ? normalizeEnvironmentSelector(input.environment)
         : await readSavedEnvironment(orca)
+    const env = resolveCliEnvSelector(rawEnv)
+    const envKey = canonicalEnvCacheKey(env)
     const force = input?.force === true
 
     const hostCtx = await readFocusedHostContext(orca)
-    const cached = !force ? sessionsCache.get(env) : undefined
+    const existingCached = sessionsCache.get(envKey)
+    const cached = !force ? existingCached : undefined
     let sessionsRes: Awaited<ReturnType<OrcaCliAdapter['listSessions']>>
     if (cached && Date.now() - cached.fetchedAt < SESSIONS_CACHE_TTL_MS) {
       sessionsRes = {
@@ -812,7 +1211,14 @@ export default function activate(orca: OrcaWorkerApi): void {
         cliPath: cached.cliPath
       }
     } else {
-      sessionsRes = await fetchSessionsFresh(cli, env)
+      sessionsRes = await fetchSessionsFresh(orca, cli, env)
+      if (sessionsRes.error && existingCached && existingCached.sessions.length > 0) {
+        sessionsRes = {
+          sessions: existingCached.sessions,
+          environment: env,
+          cliPath: existingCached.cliPath
+        }
+      }
     }
 
     const matchTarget = hostCtx
@@ -837,26 +1243,61 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('share.readSession', async (input) => {
-    const env =
+    const rawEnv =
       input?.environment !== undefined
         ? normalizeEnvironmentSelector(input.environment)
         : await readSavedEnvironment(orca)
+    const env = resolveCliEnvSelector(rawEnv)
     const sessionId = input?.sessionId ?? ''
     const limit = input?.limit ?? 100
     const force = input?.force === true
+    const trimmedId = sessionId.trim()
 
-    if (!force && sessionId.trim()) {
-      const cached = transcriptCache.get(transcriptKey(env, sessionId))
-      if (cached && Date.now() - cached.fetchedAt < TRANSCRIPT_CACHE_TTL_MS) {
-        lastTrackedEnv = env
-        lastTrackedSessionId = sessionId.trim()
-        return cached.transcript
+    if (!force && trimmedId) {
+      const cached = transcriptCache.get(transcriptKey(env, trimmedId))
+      if (cached) {
+        const age = Date.now() - cached.fetchedAt
+        if (age < TRANSCRIPT_CACHE_TTL_MS) {
+          lastTrackedEnv = env
+          lastTrackedSessionId = trimmedId
+          return cached.transcript
+        }
+        if (age < TRANSCRIPT_STALE_TTL_MS) {
+          lastTrackedEnv = env
+          lastTrackedSessionId = trimmedId
+          const prevTranscript = cached.transcript
+          void fetchTranscriptFresh(orca, cli, env, trimmedId, limit)
+            .then((fresh) => {
+              if (transcriptsDiffer(prevTranscript, fresh)) {
+                safePostToPanels(orca, 'share.transcriptUpdated', {
+                  environment: env,
+                  sessionId: trimmedId,
+                  transcript: fresh
+                })
+              }
+            })
+            .catch(() => {})
+          return prevTranscript
+        }
       }
     }
-    const transcript = await fetchTranscriptFresh(cli, env, sessionId, limit)
-    lastTrackedEnv = env
-    lastTrackedSessionId = transcript.sessionId
-    return transcript
+
+    try {
+      const transcript = await fetchTranscriptFresh(orca, cli, env, sessionId, limit)
+      lastTrackedEnv = env
+      lastTrackedSessionId = transcript.sessionId
+      return transcript
+    } catch (err) {
+      if (trimmedId) {
+        const stale = transcriptCache.get(transcriptKey(env, trimmedId))
+        if (stale) {
+          lastTrackedEnv = env
+          lastTrackedSessionId = trimmedId
+          return stale.transcript
+        }
+      }
+      throw err
+    }
   })
 
   orca.panels.handle('share.savePng', async (input) => {
