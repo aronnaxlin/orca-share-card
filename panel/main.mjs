@@ -89,6 +89,7 @@ let autoRetryTimer = null
 let snapshotSaveTimer = null
 let loadGeneration = 0
 let hasLiveSyncResult = false
+let initialSyncPending = Boolean(window.orca?.plugin?.request)
 const panelTranscriptCache = new Map()
 const panelSessionsCache = new Map()
 
@@ -977,43 +978,81 @@ function resolveActiveEnvironmentLabel() {
   return activeEnvironment === 'local' ? 'Local' : activeEnvironment
 }
 
-function renderEnvironmentOptions() {
-  envSelectEl.replaceChildren()
+let pendingEnvOptionsRender = false
+let lastRenderedEnvSig = ''
+
+function renderEnvironmentOptions({ force = false } = {}) {
+  if (!force && Date.now() < selectInteractingUntil) {
+    pendingEnvOptionsRender = true
+    return
+  }
+  pendingEnvOptionsRender = false
+
+  if (environments.length === 0 && initialSyncPending) {
+    const sig = '__detecting__'
+    if (force || sig !== lastRenderedEnvSig) {
+      envSelectEl.replaceChildren()
+      const opt = document.createElement('option')
+      opt.value = ''
+      opt.textContent = 'Detecting…'
+      opt.disabled = true
+      envSelectEl.appendChild(opt)
+      lastRenderedEnvSig = sig
+    }
+    envSelectEl.value = ''
+    return
+  }
+
   const list =
     environments.length > 0
       ? environments
       : [{ id: 'local', name: 'local', kind: 'local', platform: null, endpoint: null, lastUsedAt: 0 }]
 
+  const items = []
   let foundActive = false
   for (const env of list) {
-    const opt = document.createElement('option')
-    opt.value = env.id
-    opt.textContent = formatEnvironmentLabel(env)
-    if (env.kind === 'local' && env.name && env.name !== 'local') {
-      opt.title = `Local (${env.name})`
+    const countNote =
+      typeof env.sessionCount === 'number'
+        ? env.sessionCount === 0
+          ? ' · No active sessions'
+          : ` · ${env.sessionCount} session${env.sessionCount === 1 ? '' : 's'}`
+        : ''
+    let title = ''
+    if (env.kind === 'local') {
+      const hostPart = env.name && env.name !== 'local' ? ` (${env.name})` : ''
+      title = `Local${hostPart}${countNote}`
     } else if (env.kind === 'paired') {
-      opt.title = `Server: ${env.name || env.id}${env.platform ? ` (${env.platform})` : ''}`
+      title = `Server: ${env.name || env.id}${env.platform ? ` (${env.platform})` : ''}${countNote}`
     }
     if (env.id === activeEnvironment || (activeEnvironment !== 'local' && env.name === activeEnvironment)) {
       foundActive = true
     }
-    envSelectEl.appendChild(opt)
+    items.push({ value: env.id, label: formatEnvironmentLabel(env), title })
   }
 
   if (!foundActive && activeEnvironment) {
-    const customOpt = document.createElement('option')
-    customOpt.value = activeEnvironment
-    customOpt.textContent = activeEnvironment
-    envSelectEl.appendChild(customOpt)
+    items.push({ value: activeEnvironment, label: activeEnvironment, title: activeEnvironment })
+  }
+  items.push({ value: CUSTOM_ENV_OPTION, label: 'Custom…', title: 'Enter a custom environment selector' })
+
+  const sig = items.map((i) => `${i.value}\0${i.label}\0${i.title}`).join('\n')
+  if (force || sig !== lastRenderedEnvSig) {
+    envSelectEl.replaceChildren()
+    for (const item of items) {
+      const opt = document.createElement('option')
+      opt.value = item.value
+      opt.textContent = item.label
+      if (item.title) opt.title = item.title
+      envSelectEl.appendChild(opt)
+    }
+    lastRenderedEnvSig = sig
   }
 
-  const customTrigger = document.createElement('option')
-  customTrigger.value = CUSTOM_ENV_OPTION
-  customTrigger.textContent = 'Custom…'
-  envSelectEl.appendChild(customTrigger)
-
   const matchByName = list.find((e) => e.name === activeEnvironment && e.id !== activeEnvironment)
-  envSelectEl.value = matchByName ? matchByName.id : activeEnvironment
+  const targetVal = matchByName ? matchByName.id : activeEnvironment
+  if (envSelectEl.value !== targetVal) {
+    envSelectEl.value = targetVal
+  }
 }
 
 function applyClipboardTooltip() {
@@ -1051,6 +1090,21 @@ function renderSessionOptions({ force = false } = {}) {
     return
   }
   pendingSessionOptionsRender = false
+
+  if (sessions.length === 0 && initialSyncPending) {
+    const sig = '__loading__'
+    if (force || sig !== lastRenderedSessionSig) {
+      sessionSelectEl.replaceChildren()
+      const opt = document.createElement('option')
+      opt.value = ''
+      opt.textContent = 'Finding latest session…'
+      opt.disabled = true
+      sessionSelectEl.appendChild(opt)
+      lastRenderedSessionSig = sig
+    }
+    sessionSelectEl.value = ''
+    return
+  }
 
   const baseCounts = new Map()
   for (const s of sessions) {
@@ -1147,6 +1201,15 @@ function render() {
   renderTurnHeaderAndChips()
   renderSwatches()
   updateSaveInfoNote()
+  if (initialSyncPending && sessions.length === 0 && cardSourceMode !== 'paste') {
+    const loadingEl = document.createElement('div')
+    loadingEl.className = 'preview-loading'
+    loadingEl.textContent = 'Finding latest live session…'
+    scalerEl.replaceChildren(loadingEl)
+    scalerEl.style.transform = 'none'
+    scalerEl.style.marginBottom = '0px'
+    return
+  }
   scalerEl.replaceChildren(buildCardDom(activeCardData()))
   fitPreview()
 }
@@ -1518,6 +1581,16 @@ async function hydrateSnapshotOnStartup() {
     const snap = await window.orca.storage.get(SNAPSHOT_STORAGE_KEY)
     if (!snap || typeof snap !== 'object') return
     if (hasLiveSyncResult || activeSessionId !== DEMO_SESSION_ID || sessions.length > 0) return
+    if (
+      !Array.isArray(snap.sessions) ||
+      snap.sessions.length === 0 ||
+      typeof snap.activeSessionId !== 'string' ||
+      snap.activeSessionId === DEMO_SESSION_ID ||
+      !snap.sessions.some((s) => s.id === snap.activeSessionId)
+    ) {
+      return
+    }
+    initialSyncPending = false
     if (Array.isArray(snap.environments) && snap.environments.length > 0) {
       environments = snap.environments
     }
@@ -1525,23 +1598,16 @@ async function hydrateSnapshotOnStartup() {
       activeEnvironment = snap.activeEnvironment.trim()
     }
     renderEnvironmentOptions()
-    if (Array.isArray(snap.sessions) && snap.sessions.length > 0) {
-      sessions = snap.sessions
-      sessionsOwnerEnv = cacheEnvKey(activeEnvironment)
-      setPanelSessionsCache(activeEnvironment, sessions)
-      if (
-        typeof snap.activeSessionId === 'string' &&
-        sessions.some((s) => s.id === snap.activeSessionId)
-      ) {
-        activeSessionId = snap.activeSessionId
-        if (snap.transcript && Array.isArray(snap.transcript.messages)) {
-          setPanelTranscriptCache(activeEnvironment, activeSessionId, snap.transcript)
-          applyTranscriptData(activeSessionId, snap.transcript, { preserveSelection: false })
-        }
-      }
-      renderSessionOptions()
-      render()
+    sessions = snap.sessions
+    sessionsOwnerEnv = cacheEnvKey(activeEnvironment)
+    setPanelSessionsCache(activeEnvironment, sessions)
+    activeSessionId = snap.activeSessionId
+    if (snap.transcript && Array.isArray(snap.transcript.messages)) {
+      setPanelTranscriptCache(activeEnvironment, activeSessionId, snap.transcript)
+      applyTranscriptData(activeSessionId, snap.transcript, { preserveSelection: false })
     }
+    renderSessionOptions()
+    render()
   } catch {
     // snapshot hydration is best-effort
   }
@@ -1642,6 +1708,7 @@ async function syncActive({
     if (followActive && !autoFollow) return
 
     hasLiveSyncResult = true
+    initialSyncPending = false
     applyStatusInfo(res?.status)
     if (Array.isArray(res?.environments) && res.environments.length > 0) {
       environments = res.environments
@@ -1735,6 +1802,20 @@ async function syncActive({
       void loadSelectedSession(res.activeSessionId, { force: false, silent })
     } else if (sessions.length === 0) {
       activeSessionId = DEMO_SESSION_ID
+      if (cardSourceMode !== 'paste') {
+        activeTranscript = {
+          title: MOCK_CARD.title,
+          agent: MOCK_CARD.agent || 'antigravity',
+          messages: MOCK_CARD.messages.map((m) => ({ ...m })),
+          meta: MOCK_CARD.meta,
+          limited: false,
+          toolCount: 0
+        }
+        activeTurnPreset = 'last1'
+        selectedIds = new Set(selectExchangePresetIds(activeTranscript.messages, 'last1'))
+        expandedTurnIds.clear()
+        lastToggledIndex = -1
+      }
       renderSessionOptions()
       render()
       const firstPaired = environments.find((e) => e.kind === 'paired')
@@ -1751,6 +1832,9 @@ async function syncActive({
   } catch (err) {
     if (gen !== loadGeneration || err?.code === 'stale') return
     if (followActive && !autoFollow) return
+    initialSyncPending = false
+    renderEnvironmentOptions()
+    renderSessionOptions()
     const envLabel = resolveActiveEnvironmentLabel()
     if (isTransientWorkerError(err) && retryCount < 3) {
       const delayMs = [1500, 3000, 5000][retryCount] || 5000
@@ -2004,16 +2088,26 @@ sessionSelectEl.addEventListener('blur', () => {
     renderSessionOptions({ force: true })
   }
 })
+envSelectEl.addEventListener('blur', () => {
+  selectInteractingUntil = 0
+  if (pendingEnvOptionsRender) {
+    renderEnvironmentOptions({ force: true })
+  }
+})
 
 // --- Wire Controls ---
 envSelectEl.addEventListener('change', () => {
-  selectInteractingUntil = 0
   const chosen = envSelectEl.value
+  selectInteractingUntil = 0
+  if (pendingEnvOptionsRender) {
+    renderEnvironmentOptions({ force: true })
+  }
+  if (!chosen) return
   if (chosen === CUSTOM_ENV_OPTION) {
     setOpenPopover('custom-env')
     customEnvInputEl.value = activeEnvironment === 'local' ? '' : activeEnvironment
     customEnvInputEl.focus()
-    renderEnvironmentOptions()
+    renderEnvironmentOptions({ force: true })
     return
   }
   void applySelectedEnvironment(chosen)
@@ -2282,6 +2376,7 @@ window.orca?.plugin?.on?.('share.activeChanged', (payload) => {
   clearAutoRetryTimer()
   loadGeneration += 1
   hasLiveSyncResult = true
+  initialSyncPending = false
   if (typeof payload.environment === 'string' && payload.environment.trim()) {
     activeEnvironment = payload.environment.trim()
     renderEnvironmentOptions()
@@ -2352,6 +2447,7 @@ window.orca?.plugin?.on?.('share.copied', ({ tool }) => {
 
 // Test/screenshot hooks
 window.__shareCardSetData = (cardData, options = {}) => {
+  initialSyncPending = false
   if (typeof options.dpr === 'number' && [1, 2, 3].includes(options.dpr)) {
     dpr = options.dpr
   }

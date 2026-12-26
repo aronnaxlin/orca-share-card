@@ -19,7 +19,9 @@ import {
   isTransientCliError,
   normalizeEnvironmentSelector,
   pickBestSessionId,
+  rankEnvironmentsByLatestSession,
   resolveEnvironmentFromHostId,
+  type EnvironmentSessionStats,
   type OrcaCliAdapter
 } from './orcaCli'
 import type {
@@ -31,7 +33,7 @@ import type {
   ShareSyncResult
 } from './protocol'
 
-const PLUGIN_VERSION = '0.2.1'
+const PLUGIN_VERSION = '0.2.3'
 const STORAGE_ENV_KEY = 'selectedEnvironment'
 const STORAGE_ENVS_CACHE_KEY = 'cachedEnvironments'
 const MAX_PNG_BYTES = 20 * 1024 * 1024
@@ -47,6 +49,9 @@ const MAX_TRANSCRIPT_CACHE = 32
 const MAX_PUSH_PAYLOAD_BYTES = 220 * 1024
 const MAX_CLI_RETRY_ATTEMPTS = 3
 const DEFAULT_RETRY_BASE_DELAY_MS = 250
+const DEFAULT_DISCOVERY_GRACE_MS = 1_800
+const DISCOVERY_UNAVAILABLE_COOLDOWN_MS = 30_000
+const MAX_DISCOVERY_PAIRED_ENVS = 6
 const PREFETCH_MAX_SESSIONS = 3
 const PREFETCH_CONCURRENCY = 2
 const PNG_DATA_URL_RE = /^data:image\/png;base64,([A-Za-z0-9+/=\s]+)$/
@@ -90,12 +95,14 @@ let testCliAdapter: OrcaCliAdapter | null = null
 let testClipboardRunner: ClipboardRunner | null = null
 let eventDebounceMs = 150
 let retryBaseDelayMs = DEFAULT_RETRY_BASE_DELAY_MS
+let discoveryGraceMs = DEFAULT_DISCOVERY_GRACE_MS
 let prefetchInTests = false
 
 let envCache: EnvCacheEntry | null = null
 let envInFlight: Promise<Awaited<ReturnType<OrcaCliAdapter['listEnvironments']>>> | null = null
 const sessionsCache = new Map<string, SessionsCacheEntry>()
 const sessionsInFlight = new Map<string, Promise<Awaited<ReturnType<OrcaCliAdapter['listSessions']>>>>()
+const discoveryUnavailableUntil = new Map<string, number>()
 const transcriptCache = new Map<string, TranscriptCacheEntry>()
 const transcriptInFlight = new Map<string, Promise<ShareSessionTranscript>>()
 const activeUploads = new Map<string, PendingUpload>()
@@ -125,6 +132,10 @@ export function __setRetryDelayMsForTests(ms: number): void {
   retryBaseDelayMs = Math.max(0, ms)
 }
 
+export function __setDiscoveryGraceMsForTests(ms: number): void {
+  discoveryGraceMs = Math.max(0, ms)
+}
+
 export function __setPrefetchInTestsForTests(enabled: boolean): void {
   prefetchInTests = enabled
 }
@@ -134,6 +145,7 @@ export function __resetCachesForTests(): void {
   envInFlight = null
   sessionsCache.clear()
   sessionsInFlight.clear()
+  discoveryUnavailableUntil.clear()
   transcriptCache.clear()
   transcriptInFlight.clear()
   activeUploads.clear()
@@ -141,6 +153,7 @@ export function __resetCachesForTests(): void {
   lastTrackedSessionId = null
   eventDebounceMs = 150
   retryBaseDelayMs = DEFAULT_RETRY_BASE_DELAY_MS
+  discoveryGraceMs = DEFAULT_DISCOVERY_GRACE_MS
   prefetchInTests = false
   if (workspaceDebounceTimer) {
     clearTimeout(workspaceDebounceTimer)
@@ -794,6 +807,205 @@ function buildStatus(cli: OrcaCliAdapter, selectedEnvironment: string): ShareSta
   }
 }
 
+function latestUpdatedAt(sessions: readonly ShareSessionSummary[]): number {
+  let maxTs = 0
+  for (const s of sessions) {
+    if (typeof s.updatedAt === 'number' && s.updatedAt > maxTs) {
+      maxTs = s.updatedAt
+    }
+  }
+  return maxTs
+}
+
+function rankEnvironmentsWithCache(
+  environments: readonly ShareEnvironmentOption[],
+  extraResults?: ReadonlyMap<string, Awaited<ReturnType<OrcaCliAdapter['listSessions']>>>
+): ShareEnvironmentOption[] {
+  const stats = new Map<string, EnvironmentSessionStats>()
+  for (const env of environments) {
+    const extra = extraResults?.get(env.id)
+    if (extra && !extra.error) {
+      stats.set(env.id, {
+        sessionCount: extra.sessions.length,
+        latestSessionAt: latestUpdatedAt(extra.sessions)
+      })
+      continue
+    }
+    const cached = sessionsCache.get(canonicalEnvCacheKey(env.id))
+    if (cached) {
+      stats.set(env.id, {
+        sessionCount: cached.sessions.length,
+        latestSessionAt: latestUpdatedAt(cached.sessions)
+      })
+    }
+  }
+  return rankEnvironmentsByLatestSession(environments, stats)
+}
+
+async function probeEnvironmentsForBest(
+  orca: OrcaWorkerApi,
+  cli: OrcaCliAdapter,
+  environments: readonly ShareEnvironmentOption[],
+  force: boolean,
+  alreadyProbed?: ReadonlyMap<string, Awaited<ReturnType<OrcaCliAdapter['listSessions']>>>
+): Promise<{
+  rankedEnvironments: ShareEnvironmentOption[]
+  bestEnvId: string | null
+  bestSessionsRes: Awaited<ReturnType<OrcaCliAdapter['listSessions']>> | null
+  resultsByEnv: Map<string, Awaited<ReturnType<OrcaCliAdapter['listSessions']>>>
+}> {
+  const now = Date.now()
+  const resultsByEnv = new Map<string, Awaited<ReturnType<OrcaCliAdapter['listSessions']>>>()
+  if (alreadyProbed) {
+    for (const [k, v] of alreadyProbed.entries()) {
+      resultsByEnv.set(k, v)
+    }
+  }
+
+  const localEnvs = environments.filter((e) => e.kind === 'local')
+  const pairedEnvs = environments.filter((e) => e.kind === 'paired').slice(0, MAX_DISCOVERY_PAIRED_ENVS)
+  const candidates = [...localEnvs, ...pairedEnvs]
+
+  const runBatch = async (batch: readonly ShareEnvironmentOption[]): Promise<void> => {
+    const pending: { envId: string; promise: Promise<Awaited<ReturnType<OrcaCliAdapter['listSessions']>>> }[] = []
+
+    for (const env of batch) {
+      if (resultsByEnv.has(env.id)) continue
+      const envKey = canonicalEnvCacheKey(env.id)
+      const cached = !force ? sessionsCache.get(envKey) : undefined
+      if (cached && now - cached.fetchedAt < SESSIONS_CACHE_TTL_MS) {
+        resultsByEnv.set(env.id, {
+          sessions: cached.sessions,
+          environment: env.id,
+          cliPath: cached.cliPath
+        })
+        continue
+      }
+      const p = fetchSessionsFresh(orca, cli, env.id)
+        .then((res) => {
+          if (res.error) {
+            if (env.kind === 'paired') {
+              discoveryUnavailableUntil.set(envKey, Date.now() + DISCOVERY_UNAVAILABLE_COOLDOWN_MS)
+            }
+          } else {
+            discoveryUnavailableUntil.delete(envKey)
+          }
+          resultsByEnv.set(env.id, res)
+          return res
+        })
+        .catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err)
+          if (env.kind === 'paired') {
+            discoveryUnavailableUntil.set(envKey, Date.now() + DISCOVERY_UNAVAILABLE_COOLDOWN_MS)
+          }
+          const fallback: Awaited<ReturnType<OrcaCliAdapter['listSessions']>> = {
+            sessions: [],
+            environment: env.id,
+            cliPath: cli.cliPath(),
+            error: msg
+          }
+          resultsByEnv.set(env.id, fallback)
+          return fallback
+        })
+      pending.push({ envId: env.id, promise: p })
+    }
+
+    if (pending.length === 0) return
+
+    const hasLiveSessionsAlready = () => {
+      for (const r of resultsByEnv.values()) {
+        if (!r.error && r.sessions.length > 0) return true
+      }
+      return false
+    }
+
+    await new Promise<void>((resolve) => {
+      let remaining = pending.length
+      let done = false
+      let graceTimer: ReturnType<typeof setTimeout> | null = null
+
+      const finish = () => {
+        if (done) return
+        done = true
+        if (graceTimer) {
+          clearTimeout(graceTimer)
+          graceTimer = null
+        }
+        resolve()
+      }
+
+      const armGraceIfReady = () => {
+        if (done || graceTimer || remaining <= 0) return
+        if (!hasLiveSessionsAlready()) return
+        if (discoveryGraceMs <= 0) return
+        graceTimer = setTimeout(finish, discoveryGraceMs)
+      }
+
+      armGraceIfReady()
+
+      for (const item of pending) {
+        void item.promise.finally(() => {
+          remaining -= 1
+          if (remaining <= 0) {
+            finish()
+            return
+          }
+          armGraceIfReady()
+        })
+      }
+    })
+  }
+
+  const activeBatch: ShareEnvironmentOption[] = []
+  const cooledDownPaired: ShareEnvironmentOption[] = []
+  for (const env of candidates) {
+    const envKey = canonicalEnvCacheKey(env.id)
+    const cooled =
+      !force &&
+      env.kind === 'paired' &&
+      !resultsByEnv.has(env.id) &&
+      (discoveryUnavailableUntil.get(envKey) ?? 0) > now
+    if (cooled) {
+      cooledDownPaired.push(env)
+    } else {
+      activeBatch.push(env)
+    }
+  }
+
+  await runBatch(activeBatch)
+
+  // If no machine returned real sessions yet, also probe cooled-down paired servers so Mac never falls back to empty Local
+  const foundAnyReal = Array.from(resultsByEnv.values()).some((r) => !r.error && r.sessions.length > 0)
+  if (!foundAnyReal && cooledDownPaired.length > 0) {
+    await runBatch(cooledDownPaired)
+  }
+
+  const rankedEnvironments = rankEnvironmentsWithCache(environments, resultsByEnv)
+  let bestEnvId: string | null = null
+  let bestSessionsRes: Awaited<ReturnType<OrcaCliAdapter['listSessions']>> | null = null
+
+  for (const env of rankedEnvironments) {
+    const res = resultsByEnv.get(env.id)
+    if (res && !res.error && res.sessions.length > 0) {
+      bestEnvId = env.id
+      bestSessionsRes = res
+      break
+    }
+    const staleCached = sessionsCache.get(canonicalEnvCacheKey(env.id))
+    if (staleCached && staleCached.sessions.length > 0) {
+      bestEnvId = env.id
+      bestSessionsRes = {
+        sessions: staleCached.sessions,
+        environment: env.id,
+        cliPath: staleCached.cliPath
+      }
+      break
+    }
+  }
+
+  return { rankedEnvironments, bestEnvId, bestSessionsRes, resultsByEnv }
+}
+
 async function performSyncActive(
   orca: OrcaWorkerApi,
   cli: OrcaCliAdapter,
@@ -816,6 +1028,8 @@ async function performSyncActive(
   let environments: ShareEnvironmentOption[] = envInfo.environments
   let targetEnv = savedEnvRaw ?? 'local'
   let autoSelectedEnvironment = false
+  let focusedPairedResolved = false
+  let focusedLocalWithActiveAgents = false
 
   if (opts.environment !== undefined) {
     targetEnv = resolveCliEnvSelector(opts.environment, environments)
@@ -830,12 +1044,44 @@ async function performSyncActive(
     if (resolved.environment) {
       targetEnv = resolved.environment
       autoSelectedEnvironment = true
+      focusedPairedResolved = hostCtx.hostId.startsWith('runtime:')
+      focusedLocalWithActiveAgents =
+        !focusedPairedResolved && targetEnv === 'local' && hostCtx.agentSessionIds.length > 0
     }
   } else {
     targetEnv = resolveCliEnvSelector(targetEnv, environments)
   }
 
-  const activeWorkspace: ShareActiveWorkspace | null = hostCtx
+  // Decide whether automatic multi-environment discovery should rank machines by newest real session:
+  // Triggered on auto-follow startup/Welcome screen or empty local context whenever paired servers exist
+  // and the user hasn't manually overridden the machine.
+  const hasMultipleEnvironments = environments.length > 1
+  const shouldDiscoverBestEnv =
+    opts.environment === undefined &&
+    followActive &&
+    hasMultipleEnvironments &&
+    !focusedPairedResolved &&
+    !focusedLocalWithActiveAgents
+
+  // If every candidate environment is already warm in cache, pick the top-ranked live environment immediately
+  if (shouldDiscoverBestEnv && !force) {
+    const allKnownWarm = environments.every((e) => {
+      const key = canonicalEnvCacheKey(e.id)
+      const c = sessionsCache.get(key)
+      if (c && Date.now() - c.fetchedAt < SESSIONS_STALE_TTL_MS) return true
+      return e.kind === 'paired' && (discoveryUnavailableUntil.get(key) ?? 0) > Date.now()
+    })
+    if (allKnownWarm) {
+      environments = rankEnvironmentsWithCache(environments)
+      const topLive = environments.find((e) => (e.sessionCount ?? 0) > 0)
+      if (topLive) {
+        targetEnv = topLive.id
+        autoSelectedEnvironment = true
+      }
+    }
+  }
+
+  let activeWorkspace: ShareActiveWorkspace | null = hostCtx
     ? {
         workspaceId: hostCtx.workspaceId,
         displayName: hostCtx.displayName,
@@ -854,128 +1100,185 @@ async function performSyncActive(
       }
     : null
 
-  const envCacheKey = canonicalEnvCacheKey(targetEnv)
-  const cachedSessEntry = !force ? sessionsCache.get(envCacheKey) : undefined
-  const cachedPreferred =
-    !followActive &&
-    preferredSessionId &&
-    cachedSessEntry?.sessions.some((s) => s.id === preferredSessionId)
-      ? preferredSessionId
-      : null
-  const cachedMatchedId = cachedSessEntry
-    ? cachedPreferred ||
-      pickBestSessionId(cachedSessEntry.sessions, matchTarget) ||
-      chooseFallbackSessionId(cachedSessEntry.sessions)
-    : null
-  const speculativeSessionId =
-    (!followActive && preferredSessionId) || hostCtx?.agentSessionIds[0] || cachedMatchedId
+  // Warm cache fast path (instant switch between recently viewed local or cloud workspaces)
+  const canUseWarmFastPath =
+    !force &&
+    (!shouldDiscoverBestEnv ||
+      environments.every((e) => {
+        const key = canonicalEnvCacheKey(e.id)
+        const c = sessionsCache.get(key)
+        if (c && Date.now() - c.fetchedAt < SESSIONS_STALE_TTL_MS) return true
+        return e.kind === 'paired' && (discoveryUnavailableUntil.get(key) ?? 0) > Date.now()
+      }))
 
-  const cachedTransEntry =
-    !force && speculativeSessionId
+  if (canUseWarmFastPath) {
+    const envCacheKey = canonicalEnvCacheKey(targetEnv)
+    const cachedSessEntry = sessionsCache.get(envCacheKey)
+    const cachedPreferred =
+      !followActive &&
+      preferredSessionId &&
+      cachedSessEntry?.sessions.some((s) => s.id === preferredSessionId)
+        ? preferredSessionId
+        : null
+    const cachedMatchedId = cachedSessEntry
+      ? cachedPreferred ||
+        pickBestSessionId(cachedSessEntry.sessions, matchTarget) ||
+        chooseFallbackSessionId(cachedSessEntry.sessions)
+      : null
+    const speculativeSessionId =
+      (!followActive && preferredSessionId) || hostCtx?.agentSessionIds[0] || cachedMatchedId
+
+    const cachedTransEntry = speculativeSessionId
       ? transcriptCache.get(transcriptKey(targetEnv, speculativeSessionId))
       : undefined
 
-  // Warm cache fast path (instant switch between recently viewed local or cloud workspaces)
-  if (cachedSessEntry && cachedTransEntry && speculativeSessionId) {
-    const sessAge = Date.now() - cachedSessEntry.fetchedAt
-    const transAge = Date.now() - cachedTransEntry.fetchedAt
-    if (sessAge < SESSIONS_STALE_TTL_MS && transAge < TRANSCRIPT_STALE_TTL_MS) {
-      lastTrackedEnv = targetEnv
-      lastTrackedSessionId = speculativeSessionId
+    if (cachedSessEntry && cachedSessEntry.sessions.length > 0 && cachedTransEntry && speculativeSessionId) {
+      const sessAge = Date.now() - cachedSessEntry.fetchedAt
+      const transAge = Date.now() - cachedTransEntry.fetchedAt
+      if (sessAge < SESSIONS_STALE_TTL_MS && transAge < TRANSCRIPT_STALE_TTL_MS) {
+        lastTrackedEnv = targetEnv
+        lastTrackedSessionId = speculativeSessionId
 
-      // Silent background SWR revalidation if cache is past fresh window
-      if (sessAge >= SESSIONS_CACHE_TTL_MS || transAge >= TRANSCRIPT_CACHE_TTL_MS) {
-        const bgEnv = targetEnv
-        const bgSid = speculativeSessionId
-        const prevSessions = cachedSessEntry.sessions
-        const prevTranscript = cachedTransEntry.transcript
-        void Promise.all([
-          fetchSessionsFresh(orca, cli, bgEnv).catch(() => null),
-          fetchTranscriptFresh(orca, cli, bgEnv, bgSid, 100).catch(() => null)
-        ]).then(([freshSess, freshTrans]) => {
-          if (freshSess && !freshSess.error && sessionsDiffer(prevSessions, freshSess.sessions)) {
-            const nextActive =
-              (!followActive && preferredSessionId && freshSess.sessions.some((s) => s.id === preferredSessionId)
-                ? preferredSessionId
-                : null) ||
-              pickBestSessionId(freshSess.sessions, matchTarget) ||
-              bgSid
-            safePostToPanels(orca, 'share.sessionsUpdated', {
-              environment: bgEnv,
-              sessions: freshSess.sessions,
-              activeSessionId: nextActive
-            })
-          }
-          if (freshTrans && transcriptsDiffer(prevTranscript, freshTrans)) {
-            safePostToPanels(orca, 'share.transcriptUpdated', {
-              environment: bgEnv,
-              sessionId: bgSid,
-              transcript: freshTrans
-            })
-          }
-        })
-      }
+        if (sessAge >= SESSIONS_CACHE_TTL_MS || transAge >= TRANSCRIPT_CACHE_TTL_MS) {
+          const bgEnv = targetEnv
+          const bgSid = speculativeSessionId
+          const prevSessions = cachedSessEntry.sessions
+          const prevTranscript = cachedTransEntry.transcript
+          void Promise.all([
+            fetchSessionsFresh(orca, cli, bgEnv).catch(() => null),
+            fetchTranscriptFresh(orca, cli, bgEnv, bgSid, 100).catch(() => null)
+          ]).then(([freshSess, freshTrans]) => {
+            if (freshSess && !freshSess.error && sessionsDiffer(prevSessions, freshSess.sessions)) {
+              const nextActive =
+                (!followActive && preferredSessionId && freshSess.sessions.some((s) => s.id === preferredSessionId)
+                  ? preferredSessionId
+                  : null) ||
+                pickBestSessionId(freshSess.sessions, matchTarget) ||
+                bgSid
+              safePostToPanels(orca, 'share.sessionsUpdated', {
+                environment: bgEnv,
+                sessions: freshSess.sessions,
+                activeSessionId: nextActive
+              })
+            }
+            if (freshTrans && transcriptsDiffer(prevTranscript, freshTrans)) {
+              safePostToPanels(orca, 'share.transcriptUpdated', {
+                environment: bgEnv,
+                sessionId: bgSid,
+                transcript: freshTrans
+              })
+            }
+          })
+        }
 
-      return {
-        status: buildStatus(cli, savedEnvRaw ?? 'local'),
-        environments,
-        activeEnvironment: targetEnv,
-        autoSelectedEnvironment,
-        activeWorkspace,
-        sessions: cachedSessEntry.sessions,
-        activeSessionId: speculativeSessionId,
-        transcript: cachedTransEntry.transcript,
-        fromCache: true,
-        ...(sessAge >= SESSIONS_CACHE_TTL_MS || transAge >= TRANSCRIPT_CACHE_TTL_MS ? { stale: true } : {})
+        const rankedEnvs = rankEnvironmentsWithCache(environments)
+        return {
+          status: buildStatus(cli, savedEnvRaw ?? 'local'),
+          environments: rankedEnvs,
+          activeEnvironment: targetEnv,
+          autoSelectedEnvironment,
+          activeWorkspace,
+          sessions: cachedSessEntry.sessions,
+          activeSessionId: speculativeSessionId,
+          transcript: cachedTransEntry.transcript,
+          fromCache: true,
+          ...(sessAge >= SESSIONS_CACHE_TTL_MS || transAge >= TRANSCRIPT_CACHE_TTL_MS ? { stale: true } : {})
+        }
       }
     }
   }
 
-  // Parallel fast path: reuse fresh session list when available, otherwise run list + speculative read together
   let sessionsRes: Awaited<ReturnType<OrcaCliAdapter['listSessions']>>
   let prefetchedTranscript: ShareSessionTranscript | null = null
-  const sessionsCacheFresh =
-    Boolean(cachedSessEntry) && Date.now() - cachedSessEntry!.fetchedAt < SESSIONS_CACHE_TTL_MS
+  let rankedEnvironments: ShareEnvironmentOption[] = environments
 
-  if (sessionsCacheFresh && cachedSessEntry) {
-    sessionsRes = {
-      sessions: cachedSessEntry.sessions,
-      environment: targetEnv,
-      cliPath: cachedSessEntry.cliPath
+  if (shouldDiscoverBestEnv) {
+    // Probe all environments in parallel and auto-select the machine with the newest real session
+    const probe = await probeEnvironmentsForBest(orca, cli, environments, force)
+    rankedEnvironments = probe.rankedEnvironments
+    if (probe.bestEnvId && probe.bestSessionsRes) {
+      targetEnv = probe.bestEnvId
+      autoSelectedEnvironment = true
+      sessionsRes = probe.bestSessionsRes
+    } else {
+      // Every machine had 0 sessions (or errored); prefer first non-error environment, else targetEnv
+      const fallbackEnv = rankedEnvironments[0]?.id || targetEnv
+      targetEnv = fallbackEnv
+      sessionsRes = probe.resultsByEnv.get(fallbackEnv) || {
+        sessions: [],
+        environment: targetEnv,
+        cliPath: cli.cliPath()
+      }
     }
-    if (speculativeSessionId) {
-      prefetchedTranscript = await fetchTranscriptFresh(orca, cli, targetEnv, speculativeSessionId, 100).catch(
-        () => null
-      )
-    }
-  } else if (speculativeSessionId) {
-    const [sRes, tRes] = await Promise.all([
-      fetchSessionsFresh(orca, cli, targetEnv),
-      fetchTranscriptFresh(orca, cli, targetEnv, speculativeSessionId, 100).catch(() => null)
-    ])
-    sessionsRes = sRes
-    prefetchedTranscript = tRes
   } else {
-    sessionsRes = await fetchSessionsFresh(orca, cli, targetEnv)
+    // Focused workspace or explicit manual environment: single-target fast path
+    const envCacheKey = canonicalEnvCacheKey(targetEnv)
+    const cachedSessEntry = !force ? sessionsCache.get(envCacheKey) : undefined
+    const cachedPreferred =
+      !followActive &&
+      preferredSessionId &&
+      cachedSessEntry?.sessions.some((s) => s.id === preferredSessionId)
+        ? preferredSessionId
+        : null
+    const cachedMatchedId = cachedSessEntry
+      ? cachedPreferred ||
+        pickBestSessionId(cachedSessEntry.sessions, matchTarget) ||
+        chooseFallbackSessionId(cachedSessEntry.sessions)
+      : null
+    const speculativeSessionId =
+      (!followActive && preferredSessionId) || hostCtx?.agentSessionIds[0] || cachedMatchedId
+    const sessionsCacheFresh =
+      Boolean(cachedSessEntry) && Date.now() - cachedSessEntry!.fetchedAt < SESSIONS_CACHE_TTL_MS
+
+    if (sessionsCacheFresh && cachedSessEntry) {
+      sessionsRes = {
+        sessions: cachedSessEntry.sessions,
+        environment: targetEnv,
+        cliPath: cachedSessEntry.cliPath
+      }
+      if (speculativeSessionId) {
+        prefetchedTranscript = await fetchTranscriptFresh(orca, cli, targetEnv, speculativeSessionId, 100).catch(
+          () => null
+        )
+      }
+    } else if (speculativeSessionId) {
+      const [sRes, tRes] = await Promise.all([
+        fetchSessionsFresh(orca, cli, targetEnv),
+        fetchTranscriptFresh(orca, cli, targetEnv, speculativeSessionId, 100).catch(() => null)
+      ])
+      sessionsRes = sRes
+      prefetchedTranscript = tRes
+    } else {
+      sessionsRes = await fetchSessionsFresh(orca, cli, targetEnv)
+    }
+
+    // If an auto-followed focused host unexpectedly has 0 real sessions and other environments exist,
+    // fall back to probing all environments so we never strand the user on an empty/demo screen.
+    if (
+      opts.environment === undefined &&
+      followActive &&
+      hasMultipleEnvironments &&
+      !sessionsRes.error &&
+      sessionsRes.sessions.length === 0
+    ) {
+      const already = new Map<string, Awaited<ReturnType<OrcaCliAdapter['listSessions']>>>([
+        [targetEnv, sessionsRes]
+      ])
+      const probe = await probeEnvironmentsForBest(orca, cli, environments, force, already)
+      rankedEnvironments = probe.rankedEnvironments
+      if (probe.bestEnvId && probe.bestSessionsRes) {
+        targetEnv = probe.bestEnvId
+        autoSelectedEnvironment = true
+        sessionsRes = probe.bestSessionsRes
+        prefetchedTranscript = null
+      }
+    } else {
+      rankedEnvironments = rankEnvironmentsWithCache(environments)
+    }
   }
 
-  // Mac first-run convenience: on Welcome screen (no focused workspace), no saved preference,
-  // 0 local sessions, and at least one paired cloud server -> auto-switch to most recent paired server.
-  if (
-    !opts.environment &&
-    savedEnvRaw === null &&
-    !hostCtx &&
-    targetEnv === 'local' &&
-    !sessionsRes.error &&
-    sessionsRes.sessions.length === 0
-  ) {
-    const firstPaired = environments.find((e) => e.kind === 'paired')
-    if (firstPaired) {
-      targetEnv = firstPaired.id
-      autoSelectedEnvironment = true
-      sessionsRes = await fetchSessionsFresh(orca, cli, targetEnv)
-      prefetchedTranscript = null
-    }
+  if (activeWorkspace) {
+    activeWorkspace = { ...activeWorkspace, environment: targetEnv }
   }
 
   if (sessionsRes.error) {
@@ -995,7 +1298,7 @@ async function performSyncActive(
         : null
       return {
         status: buildStatus(cli, savedEnvRaw ?? 'local'),
-        environments,
+        environments: rankedEnvironments,
         activeEnvironment: targetEnv,
         autoSelectedEnvironment,
         activeWorkspace,
@@ -1011,7 +1314,7 @@ async function performSyncActive(
 
     return {
       status: buildStatus(cli, savedEnvRaw ?? 'local'),
-      environments,
+      environments: rankedEnvironments,
       activeEnvironment: targetEnv,
       autoSelectedEnvironment,
       activeWorkspace,
@@ -1076,7 +1379,7 @@ async function performSyncActive(
 
   return {
     status: buildStatus(cli, savedEnvRaw ?? 'local'),
-    environments,
+    environments: rankEnvironmentsWithCache(rankedEnvironments),
     activeEnvironment: targetEnv,
     autoSelectedEnvironment,
     activeWorkspace,
@@ -1180,6 +1483,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     ])
     return {
       ...info,
+      environments: rankEnvironmentsWithCache(info.environments),
       selectedEnvironment
     }
   })

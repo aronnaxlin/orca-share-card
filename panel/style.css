@@ -631,6 +631,13 @@ input[type='range']::-moz-range-thumb {
   transform-origin: top center;
 }
 
+.preview-loading {
+  padding: 56px 16px;
+  text-align: center;
+  color: var(--ui-muted-fg);
+  font-size: 12px;
+}
+
 .turn-picker-sheet {
   position: absolute;
   inset: 0;

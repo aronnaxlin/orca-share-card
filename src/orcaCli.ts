@@ -220,6 +220,60 @@ export function canonicalizeEnvironmentSelector(
   return { environment: normalized, matched: false }
 }
 
+export interface EnvironmentSessionStats {
+  sessionCount: number
+  latestSessionAt: number
+}
+
+/**
+ * Annotates and sorts environments by their newest real session timestamp (`latestSessionAt` desc).
+ * Machines with real sessions always precede empty machines; an empty `local` machine is placed last
+ * so remote servers with live sessions take priority while every environment stays manually selectable.
+ */
+export function rankEnvironmentsByLatestSession(
+  environments: readonly ShareEnvironmentOption[],
+  statsByEnvId: ReadonlyMap<string, EnvironmentSessionStats>
+): ShareEnvironmentOption[] {
+  const enriched = environments.map((env) => {
+    const stats = statsByEnvId.get(env.id)
+    if (!stats) return { ...env }
+    return {
+      ...env,
+      sessionCount: stats.sessionCount,
+      latestSessionAt: stats.latestSessionAt
+    }
+  })
+
+  if (statsByEnvId.size === 0) {
+    return enriched
+  }
+
+  return enriched.sort((a, b) => {
+    const aHas = (a.sessionCount ?? 0) > 0
+    const bHas = (b.sessionCount ?? 0) > 0
+    if (aHas !== bHas) return aHas ? -1 : 1
+
+    if (aHas && bHas) {
+      const aLatest = a.latestSessionAt ?? 0
+      const bLatest = b.latestSessionAt ?? 0
+      if (aLatest !== bLatest) return bLatest - aLatest
+      if ((a.sessionCount ?? 0) !== (b.sessionCount ?? 0)) {
+        return (b.sessionCount ?? 0) - (a.sessionCount ?? 0)
+      }
+    }
+
+    // Both have 0 sessions (or unprobed): place explicitly empty `local` last
+    const aEmptyLocal = a.kind === 'local' && a.sessionCount === 0
+    const bEmptyLocal = b.kind === 'local' && b.sessionCount === 0
+    if (aEmptyLocal !== bEmptyLocal) return aEmptyLocal ? 1 : -1
+
+    // Prefer probed paired servers over unprobed/empty ones by recency
+    if (a.lastUsedAt !== b.lastUsedAt) return b.lastUsedAt - a.lastUsedAt
+    if (a.kind !== b.kind) return a.kind === 'paired' ? -1 : 1
+    return a.name.localeCompare(b.name)
+  })
+}
+
 /**
  * Maps an Orca Host API `workspace.list` `hostId` (`local`, `ssh:...`, `runtime:<id>`)
  * to the corresponding `--environment` selector (`local` or paired server id).

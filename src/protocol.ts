@@ -9,6 +9,10 @@ export interface ShareEnvironmentOption {
   installationId?: string | null
   pairedDeviceId?: string | null
   lastUsedAt: number
+  /** Number of real sessions discovered on this machine (omitted if not probed yet). */
+  sessionCount?: number
+  /** Timestamp (`updatedAt`) of the newest real session on this machine (`0` when empty). */
+  latestSessionAt?: number
 }
 
 export interface ShareClipboardSupport {

@@ -12,6 +12,7 @@ import {
   normalizeEnvironmentSelector,
   pickActiveSessionId,
   pickBestSessionId,
+  rankEnvironmentsByLatestSession,
   resolveEnvironmentFromHostId,
   resolveSessionTitle
 } from './orcaCli'
@@ -1204,6 +1205,260 @@ test('share.syncActive preserves cached sessions on transient outage, prefetches
   const payload = push?.payload as { transcript?: unknown; transcriptTooLargeForPush?: boolean }
   assert.equal(payload.transcript, null)
   assert.equal(payload.transcriptTooLargeForPush, true)
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('rankEnvironmentsByLatestSession orders by newest real session and places empty local last', () => {
+  const envs = [
+    {
+      id: 'local',
+      name: 'MacBook-Pro',
+      kind: 'local' as const,
+      platform: 'darwin',
+      endpoint: null,
+      runtimeId: null,
+      lastUsedAt: 0
+    },
+    {
+      id: 'env-omarchy',
+      name: 'Omarchy',
+      kind: 'paired' as const,
+      platform: 'linux',
+      endpoint: 'wss://omarchy.example.com',
+      runtimeId: 'rt-omarchy',
+      lastUsedAt: 3000
+    },
+    {
+      id: 'env-memoh',
+      name: 'Memoh',
+      kind: 'paired' as const,
+      platform: 'linux',
+      endpoint: 'wss://memoh.example.com',
+      runtimeId: 'rt-memoh',
+      lastUsedAt: 2000
+    }
+  ]
+
+  // Local empty, Omarchy older, Memoh newest -> [Memoh, Omarchy, Local]
+  const ranked1 = rankEnvironmentsByLatestSession(
+    envs,
+    new Map([
+      ['local', { sessionCount: 0, latestSessionAt: 0 }],
+      ['env-omarchy', { sessionCount: 2, latestSessionAt: 1000 }],
+      ['env-memoh', { sessionCount: 5, latestSessionAt: 9000 }]
+    ])
+  )
+  assert.deepEqual(
+    ranked1.map((e) => e.id),
+    ['env-memoh', 'env-omarchy', 'local']
+  )
+  assert.equal(ranked1[0].sessionCount, 5)
+  assert.equal(ranked1[0].latestSessionAt, 9000)
+  assert.equal(ranked1[2].sessionCount, 0)
+
+  // Local empty, Omarchy unprobed/offline, Memoh has live sessions -> [Memoh, Omarchy, Local]
+  const ranked2 = rankEnvironmentsByLatestSession(
+    envs,
+    new Map([
+      ['local', { sessionCount: 0, latestSessionAt: 0 }],
+      ['env-memoh', { sessionCount: 1, latestSessionAt: 5000 }]
+    ])
+  )
+  assert.deepEqual(
+    ranked2.map((e) => e.id),
+    ['env-memoh', 'env-omarchy', 'local']
+  )
+})
+
+test('share.syncActive auto-selects newest remote machine even with saved local or empty local workspace, while manual switch overrides without resetting', async () => {
+  main.__setRetryDelayMsForTests(0)
+  main.__setDiscoveryGraceMsForTests(500)
+
+  main.__setCliAdapterForTests({
+    cliPath: () => '/mock/orca-ide',
+    listEnvironments: async () => ({
+      cliPath: '/mock/orca-ide',
+      localMachine: { name: 'MacBook-Pro', platform: 'darwin' },
+      detectedEnvironment: 'local',
+      environments: [
+        {
+          id: 'local',
+          name: 'MacBook-Pro',
+          kind: 'local',
+          platform: 'darwin',
+          endpoint: null,
+          runtimeId: null,
+          lastUsedAt: 0
+        },
+        {
+          id: 'env-offline',
+          name: 'Omarchy',
+          kind: 'paired',
+          platform: 'linux',
+          endpoint: 'wss://omarchy.example.com',
+          runtimeId: 'rt-omarchy',
+          lastUsedAt: 9000
+        },
+        {
+          id: 'env-older',
+          name: 'Lab',
+          kind: 'paired',
+          platform: 'linux',
+          endpoint: 'wss://lab.example.com',
+          runtimeId: 'rt-lab',
+          lastUsedAt: 8000
+        },
+        {
+          id: 'env-memoh',
+          name: 'Memoh',
+          kind: 'paired',
+          platform: 'linux',
+          endpoint: 'wss://memoh.example.com',
+          runtimeId: 'rt-memoh',
+          lastUsedAt: 7000
+        }
+      ]
+    }),
+    listSessions: async (environment = 'local') => {
+      if (environment === 'local') {
+        return { cliPath: '/mock/orca-ide', environment, sessions: [] }
+      }
+      if (environment === 'env-offline') {
+        return {
+          cliPath: '/mock/orca-ide',
+          environment,
+          sessions: [],
+          error: 'Could not connect to the remote Orca runtime.',
+          errorCode: 'remote_runtime_unavailable'
+        }
+      }
+      if (environment === 'env-older') {
+        return {
+          cliPath: '/mock/orca-ide',
+          environment,
+          sessions: [
+            {
+              id: 'sess-lab-old',
+              title: 'Older Lab Chat',
+              workspace: 'lab',
+              agent: 'codex',
+              kind: 'chat',
+              state: 'done',
+              updatedAt: 2000,
+              preview: 'Old'
+            }
+          ]
+        }
+      }
+      return {
+        cliPath: '/mock/orca-ide',
+        environment,
+        sessions: [
+          {
+            id: 'sess-memoh-latest',
+            title: 'PaddleOCR MCP Tool Check',
+            workspace: 'Obsidian Keeper',
+            bot: 'Obsidian Keeper',
+            agent: 'pi',
+            kind: 'chat',
+            state: 'done',
+            updatedAt: 9500,
+            preview: 'Newest live session on Memoh'
+          },
+          {
+            id: 'sess-memoh-prev',
+            title: 'Home Chat',
+            workspace: 'Obsidian Keeper',
+            bot: 'Obsidian Keeper',
+            agent: 'pi',
+            kind: 'chat',
+            state: 'done',
+            updatedAt: 5000,
+            preview: 'Earlier'
+          }
+        ]
+      }
+    },
+    readSession: async (sessionId, _limit, environment = 'local') => ({
+      sessionId,
+      environment,
+      agent: 'pi',
+      kind: 'chat',
+      state: 'done',
+      toolCount: 3,
+      limited: false,
+      messages: [
+        { id: 'u1', index: 0, role: 'user', text: 'Check Memoh status' },
+        { id: 'a1', index: 1, role: 'assistant', text: `Live reply from ${environment}/${sessionId}` }
+      ]
+    })
+  })
+
+  // Simulate Mac with previously persisted 'local' preference AND a focused local folder that has 0 sessions
+  const host = mockHost({
+    storage: { selectedEnvironment: 'local' },
+    results: {
+      'workspace.readContext': {
+        workspaceId: 'folder:empty-local-notes',
+        branch: '',
+        displayName: 'Local Notes',
+        terminals: []
+      },
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'folder:empty-local-notes',
+            kind: 'folder',
+            name: 'Local Notes',
+            path: '/Users/owner/notes',
+            branch: null,
+            hostId: 'local'
+          }
+        ],
+        truncated: false
+      },
+      'agents.list': { agents: [] }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+
+  // Startup auto-jumps directly to Memoh (newest updatedAt=9500), skipping empty Local & offline Omarchy
+  const boot = await worker.request('share.syncActive', { followActive: true })
+  assert.equal(boot.activeEnvironment, 'env-memoh')
+  assert.equal(boot.autoSelectedEnvironment, true)
+  assert.equal(boot.activeSessionId, 'sess-memoh-latest')
+  assert.equal(boot.transcript?.messages[1].text, 'Live reply from env-memoh/sess-memoh-latest')
+  // Environments dropdown preserves all 4 machines, ranked by latest session with empty Local placed last
+  assert.deepEqual(
+    boot.environments.map((e) => e.id),
+    ['env-memoh', 'env-older', 'env-offline', 'local']
+  )
+  assert.equal(boot.environments[0].sessionCount, 2)
+  assert.equal(boot.environments[3].sessionCount, 0)
+
+  // Manual switch to Lab overrides auto-selection and does not reset back to Memoh
+  await worker.request('share.setEnvironment', { environment: 'env-older' })
+  const manualLab = await worker.request('share.syncActive', {
+    environment: 'env-older',
+    followActive: false
+  })
+  assert.equal(manualLab.activeEnvironment, 'env-older')
+  assert.equal(manualLab.autoSelectedEnvironment, false)
+  assert.equal(manualLab.activeSessionId, 'sess-lab-old')
+  assert.equal(manualLab.environments.length, 4)
+
+  // Manual switch to empty Local also overrides without bouncing back to Memoh
+  const manualLocal = await worker.request('share.syncActive', {
+    environment: 'local',
+    followActive: false
+  })
+  assert.equal(manualLocal.activeEnvironment, 'local')
+  assert.equal(manualLocal.autoSelectedEnvironment, false)
+  assert.equal(manualLocal.sessions.length, 0)
+  assert.equal(manualLocal.environments.length, 4)
 
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
