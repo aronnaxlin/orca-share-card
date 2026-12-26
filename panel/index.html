@@ -70,6 +70,20 @@
             <button type="button" class="chip-btn" id="pick-last2-btn">Last 2</button>
             <button type="button" class="chip-btn" id="pick-last4-btn">Last 4</button>
             <button type="button" class="chip-btn" id="pick-all-btn">All</button>
+            <button
+              type="button"
+              class="unit-trigger"
+              id="turn-unit-popover-btn"
+              aria-expanded="false"
+              aria-controls="turn-unit-popover"
+              aria-label="Choose Last N preset mode"
+              title="Preset mode: By exchange (click to switch)"
+            >
+              <span id="turn-unit-label">Q&amp;A</span>
+              <svg class="unit-chevron" width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m6 9 6 6 6-6" />
+              </svg>
+            </button>
           </div>
         </div>
 
@@ -104,6 +118,33 @@
           >
             <span class="backdrop-dot" id="active-backdrop-dot"></span>
           </button>
+        </div>
+
+        <!-- Popover: Turn preset unit (By exchange / By message) -->
+        <div class="tb-popover unit-popover" id="turn-unit-popover" hidden role="dialog" aria-label="Turn preset mode">
+          <div class="popover-head">
+            <span class="popover-title">Last N preset mode</span>
+          </div>
+          <div class="unit-option-list" role="radiogroup" aria-label="Last N counting mode">
+            <button type="button" class="unit-option active" role="radio" aria-checked="true" data-turn-unit="exchange">
+              <span class="unit-option-main">
+                <span class="unit-option-title">By exchange</span>
+                <span class="unit-option-desc">Prompt + all assistant replies (1 Q&amp;A)</span>
+              </span>
+              <svg class="unit-option-check" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M20 6 9 17l-5-5" />
+              </svg>
+            </button>
+            <button type="button" class="unit-option" role="radio" aria-checked="false" data-turn-unit="message">
+              <span class="unit-option-main">
+                <span class="unit-option-title">By message</span>
+                <span class="unit-option-desc">Individual messages (user or assistant)</span>
+              </span>
+              <svg class="unit-option-check" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M20 6 9 17l-5-5" />
+              </svg>
+            </button>
+          </div>
         </div>
 
         <!-- Popover: Custom environment selector -->

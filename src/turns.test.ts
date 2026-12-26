@@ -2,8 +2,11 @@ import { assert, test } from 'orca/testing'
 import {
   groupMessagesIntoExchanges,
   matchesExchangePreset,
+  matchesTurnPreset,
+  normalizeTurnUnit,
   resolveActiveTurnPreset,
-  selectExchangePresetIds
+  selectExchangePresetIds,
+  selectTurnPresetIds
 } from '../panel/turns.mjs'
 
 test('groupMessagesIntoExchanges groups user prompts with all following assistant replies', () => {
@@ -108,4 +111,73 @@ test('groupMessagesIntoExchanges handles leading orphan assistant messages grace
   assert.equal(exchanges.length, 2)
   assert.deepEqual(selectExchangePresetIds(msgs, 'last1'), ['u1', 'a1'])
   assert.deepEqual(selectExchangePresetIds(msgs, 'last2'), ['a0a', 'a0b', 'u1', 'a1'])
+})
+
+test('normalizeTurnUnit defaults to exchange and accepts message', () => {
+  assert.equal(normalizeTurnUnit('exchange'), 'exchange')
+  assert.equal(normalizeTurnUnit('message'), 'message')
+  assert.equal(normalizeTurnUnit(undefined), 'exchange')
+  assert.equal(normalizeTurnUnit(''), 'exchange')
+  assert.equal(normalizeTurnUnit('unknown'), 'exchange')
+})
+
+test('selectTurnPresetIds slices strictly by message vs by exchange on multi-reply and trailing-user boundaries', () => {
+  const multiReply = [
+    { id: 'u1', role: 'user', text: 'Q1' },
+    { id: 'a1', role: 'assistant', text: 'A1' },
+    { id: 'u2', role: 'user', text: 'Q2' },
+    { id: 'a2a', role: 'assistant', text: 'A2 step 1' },
+    { id: 'a2b', role: 'assistant', text: 'A2 step 2' },
+    { id: 'a2c', role: 'assistant', text: 'A2 final' }
+  ]
+
+  // By exchange: Last 1 includes prompt + all 3 replies; Last 2 includes both rounds
+  assert.deepEqual(selectTurnPresetIds(multiReply, 'last1', 'exchange'), ['u2', 'a2a', 'a2b', 'a2c'])
+  assert.deepEqual(selectTurnPresetIds(multiReply, 'last2', 'exchange'), ['u1', 'a1', 'u2', 'a2a', 'a2b', 'a2c'])
+
+  // By message (preserving same N): Last 1 = final single message, Last 2 = last 2 messages, Last 4 = last 4 messages
+  assert.deepEqual(selectTurnPresetIds(multiReply, 'last1', 'message'), ['a2c'])
+  assert.deepEqual(selectTurnPresetIds(multiReply, 'last2', 'message'), ['a2b', 'a2c'])
+  assert.deepEqual(selectTurnPresetIds(multiReply, 'last4', 'message'), ['u2', 'a2a', 'a2b', 'a2c'])
+  assert.equal(selectTurnPresetIds(multiReply, 'all', 'message').length, multiReply.length)
+
+  // Trailing user prompt without reply yet
+  const trailingUser = [
+    { id: 'u1', role: 'user', text: 'Q1' },
+    { id: 'a1', role: 'assistant', text: 'A1' },
+    { id: 'u2', role: 'user', text: 'Still waiting…' }
+  ]
+  assert.deepEqual(selectTurnPresetIds(trailingUser, 'last1', 'message'), ['u2'])
+  assert.deepEqual(selectTurnPresetIds(trailingUser, 'last2', 'message'), ['a1', 'u2'])
+  assert.deepEqual(selectTurnPresetIds(trailingUser, 'last1', 'exchange'), ['u2'])
+  assert.deepEqual(selectTurnPresetIds(trailingUser, 'last2', 'exchange'), ['u1', 'a1', 'u2'])
+
+  // Empty & shorter-than-N boundaries
+  assert.deepEqual(selectTurnPresetIds([], 'last1', 'exchange'), [])
+  assert.deepEqual(selectTurnPresetIds([], 'last1', 'message'), [])
+  const oneMsg = [{ id: 'only', role: 'assistant', text: 'Solo' }]
+  assert.deepEqual(selectTurnPresetIds(oneMsg, 'last1', 'message'), ['only'])
+  assert.deepEqual(selectTurnPresetIds(oneMsg, 'last4', 'message'), ['only'])
+  assert.deepEqual(selectTurnPresetIds(oneMsg, 'last1', 'exchange'), ['only'])
+})
+
+test('resolveActiveTurnPreset distinguishes presets accurately under message mode and mode switches', () => {
+  const pair = [
+    { id: 'u1', role: 'user', text: 'Ask' },
+    { id: 'a1', role: 'assistant', text: 'Answer' }
+  ]
+  // Under message mode on a 2-message chat:
+  // Last 1 = ['a1'], Last 2 = ['u1', 'a1']
+  assert.equal(matchesTurnPreset(pair, new Set(['a1']), 'last1', 'message'), true)
+  assert.equal(resolveActiveTurnPreset(pair, new Set(['a1']), 'last1', 'message'), 'last1')
+  assert.equal(resolveActiveTurnPreset(pair, new Set(['u1', 'a1']), 'last2', 'message'), 'last2')
+  assert.equal(resolveActiveTurnPreset(pair, new Set(['u1', 'a1']), 'all', 'message'), 'all')
+  // Under exchange mode on the same 2-message chat:
+  // Last 1 = ['u1', 'a1']
+  assert.equal(resolveActiveTurnPreset(pair, new Set(['u1', 'a1']), 'last1', 'exchange'), 'last1')
+
+  // Single-message session keeps Last 1 active when preferred
+  const oneMsg = [{ id: 'm1', role: 'assistant', text: 'Only one' }]
+  assert.equal(resolveActiveTurnPreset(oneMsg, new Set(['m1']), 'last1', 'message'), 'last1')
+  assert.equal(resolveActiveTurnPreset(oneMsg, new Set(['m1']), 'all', 'message'), 'all')
 })

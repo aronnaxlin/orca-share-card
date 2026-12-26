@@ -22,7 +22,12 @@ import {
 } from './card-design.mjs'
 import { exportShareCardPngDataUrl } from './canvas-export.mjs'
 import { parseInlineRuns, parseMarkdownBlocks } from './markdown.mjs'
-import { groupMessagesIntoExchanges, resolveActiveTurnPreset, selectExchangePresetIds } from './turns.mjs'
+import {
+  groupMessagesIntoExchanges,
+  normalizeTurnUnit,
+  resolveActiveTurnPreset,
+  selectTurnPresetIds
+} from './turns.mjs'
 
 const DEMO_SESSION_ID = '__demo__'
 const CUSTOM_ENV_OPTION = '__custom__'
@@ -30,6 +35,7 @@ const SINGLE_SHOT_CHAR_LIMIT = 48_000
 const CHUNK_CHAR_SIZE = 48_000
 const DEFAULT_FILENAME_TEMPLATE = 'orca-share-card-{preset}-{theme}-{backdrop}'
 const USER_NAME_STORAGE_KEY = 'userDisplayName'
+const TURN_UNIT_STORAGE_KEY = 'turnPresetUnit'
 const SNAPSHOT_STORAGE_KEY = 'panelSnapshot'
 const PANEL_CACHE_FRESH_MS = 5_000
 const PANEL_MAX_TRANSCRIPT_CACHE = 32
@@ -76,8 +82,10 @@ let activeTranscript = {
   limited: false,
   toolCount: 0
 }
+let turnUnit = normalizeTurnUnit(params.get('turnUnit') || 'exchange')
+let turnUnitTouchedByUser = false
 let activeTurnPreset = 'last1'
-let selectedIds = new Set(selectExchangePresetIds(activeTranscript.messages, 'last1'))
+let selectedIds = new Set(selectTurnPresetIds(activeTranscript.messages, 'last1', turnUnit))
 let cardSourceMode = 'session' // 'session' | 'paste'
 
 // Active-session follow, request-race & panel cache state
@@ -125,6 +133,9 @@ const pickLast1Btn = document.getElementById('pick-last1-btn')
 const pickLast2Btn = document.getElementById('pick-last2-btn')
 const pickLast4Btn = document.getElementById('pick-last4-btn')
 const pickAllBtn = document.getElementById('pick-all-btn')
+const turnUnitPopoverBtn = document.getElementById('turn-unit-popover-btn')
+const turnUnitLabelEl = document.getElementById('turn-unit-label')
+const turnUnitPopoverEl = document.getElementById('turn-unit-popover')
 
 const matPopoverBtn = document.getElementById('mat-popover-btn')
 const matValueEl = document.getElementById('mat-value')
@@ -179,6 +190,7 @@ const saveAsBtn = document.getElementById('save-as-btn')
 const statusEl = document.getElementById('status')
 
 const POPOVER_MAP = {
+  'turn-unit': { panel: turnUnitPopoverEl, trigger: turnUnitPopoverBtn },
   mat: { panel: matPopoverEl, trigger: matPopoverBtn },
   backdrop: { panel: backdropPopoverEl, trigger: backdropPopoverBtn },
   'custom-env': { panel: customEnvPopoverEl, trigger: null }
@@ -712,7 +724,7 @@ function renderExchangeList() {
       event.stopPropagation()
       cardSourceMode = 'session'
       selectedIds = new Set(ex.items.map(({ msg }) => msg.id))
-      activeTurnPreset = resolveActiveTurnPreset(msgs, selectedIds, null)
+      activeTurnPreset = resolveActiveTurnPreset(msgs, selectedIds, null, turnUnit)
       lastToggledIndex = ex.items[0].idx
       setPickerOpen(false)
       render()
@@ -746,14 +758,14 @@ function renderExchangeList() {
             if (shouldSelect) selectedIds.add(msgs[k].id)
             else selectedIds.delete(msgs[k].id)
           }
-          activeTurnPreset = resolveActiveTurnPreset(msgs, selectedIds, null)
+          activeTurnPreset = resolveActiveTurnPreset(msgs, selectedIds, null, turnUnit)
           lastToggledIndex = idx
           render()
           return
         }
         if (cb.checked) selectedIds.add(msg.id)
         else selectedIds.delete(msg.id)
-        activeTurnPreset = resolveActiveTurnPreset(msgs, selectedIds, null)
+        activeTurnPreset = resolveActiveTurnPreset(msgs, selectedIds, null, turnUnit)
         lastToggledIndex = idx
         render()
       })
@@ -901,14 +913,57 @@ async function handlePasteFromClipboard() {
 function applyTurnPreset(preset) {
   cardSourceMode = 'session'
   activeTurnPreset = preset
-  selectedIds = new Set(selectExchangePresetIds(activeTranscript.messages, preset))
+  selectedIds = new Set(selectTurnPresetIds(activeTranscript.messages, preset, turnUnit))
   render()
+}
+
+function applyTurnUnit(nextUnit, { persist = true, closePopover = true, announce = false } = {}) {
+  turnUnit = normalizeTurnUnit(nextUnit)
+  if (persist && window.orca?.storage?.set) {
+    void window.orca.storage.set(TURN_UNIT_STORAGE_KEY, turnUnit).catch(() => {})
+  }
+  if (
+    cardSourceMode === 'session' &&
+    activeTurnPreset &&
+    ['last1', 'last2', 'last4', 'all'].includes(activeTurnPreset)
+  ) {
+    selectedIds = new Set(selectTurnPresetIds(activeTranscript.messages, activeTurnPreset, turnUnit))
+  }
+  if (closePopover) {
+    setOpenPopover(null)
+  }
+  render()
+  if (announce && cardSourceMode === 'session' && activeTranscript.messages.length > 0) {
+    const picked = activeTranscript.messages.filter((m) => selectedIds.has(m.id)).length
+    const total = activeTranscript.messages.length
+    const modeLabel = turnUnit === 'message' ? 'By message' : 'By exchange'
+    setStatus(`Preset mode: ${modeLabel} · ${picked}/${total} msgs`, '')
+  }
+}
+
+function renderTurnUnitControls() {
+  const isMsg = turnUnit === 'message'
+  turnUnitLabelEl.textContent = isMsg ? 'Msg' : 'Q&A'
+  turnUnitPopoverBtn.classList.toggle('is-message', isMsg)
+  turnUnitPopoverBtn.title = isMsg
+    ? 'Preset mode: By message — individual messages (click to switch)'
+    : 'Preset mode: By exchange — prompt + all assistant replies (click to switch)'
+  pickLast1Btn.title = isMsg ? 'Select last 1 message' : 'Select last 1 exchange (Q&A)'
+  pickLast2Btn.title = isMsg ? 'Select last 2 messages' : 'Select last 2 exchanges (Q&A)'
+  pickLast4Btn.title = isMsg ? 'Select last 4 messages' : 'Select last 4 exchanges (Q&A)'
+  pickAllBtn.title = 'Select all messages'
+  document.querySelectorAll('[data-turn-unit]').forEach((el) => {
+    const active = el.getAttribute('data-turn-unit') === turnUnit
+    el.classList.toggle('active', active)
+    el.setAttribute('aria-checked', String(active))
+  })
 }
 
 function renderTurnHeaderAndChips() {
   const msgs = activeTranscript.messages
   const total = msgs.length
   const picked = msgs.filter((m) => selectedIds.has(m.id)).length
+  renderTurnUnitControls()
   if (cardSourceMode === 'paste') {
     const pastedCount = nonEmptyPasteMessages().length
     turnCountLabelEl.textContent = `Pasted · ${pastedCount}`
@@ -918,7 +973,7 @@ function renderTurnHeaderAndChips() {
     }
   } else {
     turnCountLabelEl.textContent = `Turns ${picked}/${total}`
-    const activePreset = resolveActiveTurnPreset(msgs, selectedIds, activeTurnPreset)
+    const activePreset = resolveActiveTurnPreset(msgs, selectedIds, activeTurnPreset, turnUnit)
     const setChip = (btn, key) => {
       const active = activePreset === key
       btn.classList.toggle('active', active)
@@ -1653,7 +1708,7 @@ function applyTranscriptData(sessionId, transcript, { preserveSelection = false 
       activeTurnPreset === 'last4' ||
       activeTurnPreset === 'all'
     ) {
-      selectedIds = new Set(selectExchangePresetIds(msgs, activeTurnPreset))
+      selectedIds = new Set(selectTurnPresetIds(msgs, activeTurnPreset, turnUnit))
     } else {
       const kept = msgs.filter((m) => prevSelected.has(m.id)).map((m) => m.id)
       if (wasSelectingTail) {
@@ -1666,12 +1721,12 @@ function applyTranscriptData(sessionId, transcript, { preserveSelection = false 
         selectedIds = new Set(kept)
       } else {
         activeTurnPreset = 'last1'
-        selectedIds = new Set(selectExchangePresetIds(msgs, 'last1'))
+        selectedIds = new Set(selectTurnPresetIds(msgs, 'last1', turnUnit))
       }
     }
   } else {
     activeTurnPreset = 'last1'
-    selectedIds = new Set(selectExchangePresetIds(msgs, 'last1'))
+    selectedIds = new Set(selectTurnPresetIds(msgs, 'last1', turnUnit))
     expandedTurnIds.clear()
     lastToggledIndex = -1
   }
@@ -1812,7 +1867,7 @@ async function syncActive({
           toolCount: 0
         }
         activeTurnPreset = 'last1'
-        selectedIds = new Set(selectExchangePresetIds(activeTranscript.messages, 'last1'))
+        selectedIds = new Set(selectTurnPresetIds(activeTranscript.messages, 'last1', turnUnit))
         expandedTurnIds.clear()
         lastToggledIndex = -1
       }
@@ -1931,7 +1986,7 @@ async function loadSelectedSession(
       toolCount: 0
     }
     activeTurnPreset = 'last1'
-    selectedIds = new Set(selectExchangePresetIds(activeTranscript.messages, 'last1'))
+    selectedIds = new Set(selectTurnPresetIds(activeTranscript.messages, 'last1', turnUnit))
     expandedTurnIds.clear()
     lastToggledIndex = -1
     render()
@@ -2065,6 +2120,19 @@ async function loadSavedUserLabel() {
       if (typeof saved === 'string') {
         customUserLabel = saved
         render()
+      }
+    }
+  } catch {
+    // storage override is optional
+  }
+}
+
+async function loadSavedTurnUnit() {
+  try {
+    if (window.orca?.storage?.get) {
+      const saved = await window.orca.storage.get(TURN_UNIT_STORAGE_KEY)
+      if ((saved === 'exchange' || saved === 'message') && !turnUnitTouchedByUser && saved !== turnUnit) {
+        applyTurnUnit(saved, { persist: false, closePopover: false, announce: false })
       }
     }
   } catch {
@@ -2247,6 +2315,14 @@ pickLast1Btn.addEventListener('click', () => applyTurnPreset('last1'))
 pickLast2Btn.addEventListener('click', () => applyTurnPreset('last2'))
 pickLast4Btn.addEventListener('click', () => applyTurnPreset('last4'))
 pickAllBtn.addEventListener('click', () => applyTurnPreset('all'))
+
+turnUnitPopoverBtn.addEventListener('click', () => togglePopover('turn-unit'))
+document.querySelectorAll('[data-turn-unit]').forEach((el) => {
+  el.addEventListener('click', () => {
+    turnUnitTouchedByUser = true
+    applyTurnUnit(el.getAttribute('data-turn-unit'), { persist: true, closePopover: true, announce: true })
+  })
+})
 
 document.querySelectorAll('[data-preset]').forEach((el) => {
   el.addEventListener('click', () => {
@@ -2499,12 +2575,15 @@ window.__shareCardSetData = (cardData, options = {}) => {
     limited: options.limited === true,
     toolCount: typeof options.toolCount === 'number' ? options.toolCount : 0
   }
+  if (typeof options.turnUnit === 'string') {
+    turnUnit = normalizeTurnUnit(options.turnUnit)
+  }
   if (Array.isArray(options.selectedIds)) {
     selectedIds = new Set(options.selectedIds)
     activeTurnPreset =
       typeof options.turnPreset === 'string'
         ? options.turnPreset
-        : resolveActiveTurnPreset(activeTranscript.messages, selectedIds, null)
+        : resolveActiveTurnPreset(activeTranscript.messages, selectedIds, null, turnUnit)
   } else {
     const preset =
       typeof options.turnPreset === 'string' &&
@@ -2512,7 +2591,7 @@ window.__shareCardSetData = (cardData, options = {}) => {
         ? options.turnPreset
         : 'last1'
     activeTurnPreset = preset
-    selectedIds = new Set(selectExchangePresetIds(activeTranscript.messages, preset))
+    selectedIds = new Set(selectTurnPresetIds(activeTranscript.messages, preset, turnUnit))
   }
   expandedTurnIds.clear()
   lastToggledIndex = -1
@@ -2552,6 +2631,7 @@ render()
 if (window.orca?.plugin?.request) {
   void Promise.all([
     loadSavedUserLabel(),
+    loadSavedTurnUnit(),
     hydrateSnapshotOnStartup(),
     syncActive({ force: false, followActive: true })
   ])

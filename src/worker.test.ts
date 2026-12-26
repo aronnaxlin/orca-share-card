@@ -84,9 +84,12 @@ test('share.getStatus returns outputDir, version, cliPath, platform, clipboard, 
   })
 
   const worker = await mountWorker(main)
+  const manifest = JSON.parse(await readFile(join(import.meta.dirname, '..', 'orca-plugin.json'), 'utf8')) as {
+    version: string
+  }
   const status = await worker.request('share.getStatus')
   assert.equal(status.outputDir, tempDir)
-  assert.equal(status.version, '0.2.1')
+  assert.equal(status.version, manifest.version)
   assert.equal(status.cliPath, '/mock/orca-ide')
   assert.equal(status.platform, process.platform)
   assert.equal(typeof status.hostname, 'string')

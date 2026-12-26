@@ -3,7 +3,7 @@
   "execution": "trusted-worker",
   "id": "share-card",
   "name": "Share Card",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "A port of Lody's share-card experience to Orca — turn local or paired-server agent conversations into crisp 2x PNG cards.",
   "author": {
     "name": "Aronnax",

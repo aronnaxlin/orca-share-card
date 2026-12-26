@@ -94,14 +94,14 @@ body {
 
 .turns-row {
   justify-content: space-between;
-  gap: 4px;
+  gap: 3px;
   flex-wrap: nowrap;
 }
 
 .turns-left {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   min-width: 0;
   flex: 0 1 auto;
 }
@@ -111,8 +111,8 @@ body {
   height: 21px;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 0 6px;
+  gap: 3px;
+  padding: 0 5px;
   border-radius: 99px;
   border: 1px solid var(--ui-border);
   background: transparent;
@@ -232,6 +232,8 @@ body {
 .icon-btn:focus-visible,
 .popover-trigger:focus-visible,
 .follow-pill:focus-visible,
+.unit-trigger:focus-visible,
+.unit-option:focus-visible,
 .options-toggle:focus-visible,
 .chip-btn:focus-visible,
 .seg-btn:focus-visible,
@@ -363,7 +365,8 @@ html.light .seg-btn.active {
 
 .turns-trigger {
   height: 22px;
-  padding: 0 5px;
+  padding: 0 3px;
+  gap: 2px;
   border-color: transparent;
   background: transparent;
   color: var(--ui-muted-fg);
@@ -416,7 +419,7 @@ html.light .seg-btn.active {
 .quick-btns {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 1px;
   flex-shrink: 0;
 }
 
@@ -427,7 +430,7 @@ html.light .seg-btn.active {
   background: transparent;
   color: var(--ui-muted-fg);
   border-radius: var(--ui-radius-inner);
-  padding: 0 5px;
+  padding: 0 4px;
   font-family: inherit;
   font-size: 10.5px;
   font-weight: 500;
@@ -446,6 +449,109 @@ html.light .seg-btn.active {
   background: color-mix(in srgb, var(--ui-fg) 8%, var(--ui-bg));
   color: var(--ui-fg);
   border-color: var(--ui-border);
+}
+
+.unit-trigger {
+  appearance: none;
+  height: 21px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: 1px;
+  padding: 0 4px;
+  border-radius: var(--ui-radius-inner);
+  border: 1px solid var(--ui-border);
+  background: color-mix(in srgb, var(--ui-fg) 3%, var(--ui-bg));
+  color: var(--ui-muted-fg);
+  font-family: inherit;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.unit-trigger:hover,
+.unit-trigger[aria-expanded='true'] {
+  background: var(--ui-accent);
+  color: var(--ui-fg);
+  border-color: color-mix(in srgb, var(--ui-fg) 22%, var(--ui-border));
+}
+
+.unit-trigger.is-message {
+  color: var(--ui-fg);
+  border-color: color-mix(in srgb, var(--ui-fg) 24%, var(--ui-border));
+}
+
+.unit-chevron {
+  transition: transform 140ms ease;
+}
+
+.unit-trigger[aria-expanded='true'] .unit-chevron {
+  transform: rotate(180deg);
+}
+
+.unit-option-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.unit-option {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--ui-radius-inner);
+  border: 1px solid var(--ui-border);
+  background: var(--ui-bg);
+  color: var(--ui-fg);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.unit-option:hover {
+  background: var(--ui-accent);
+  color: var(--ui-accent-fg);
+}
+
+.unit-option.active {
+  border-color: var(--ui-primary);
+  background: color-mix(in srgb, var(--ui-fg) 6%, var(--ui-bg));
+}
+
+.unit-option-main {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.unit-option-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ui-fg);
+}
+
+.unit-option-desc {
+  font-size: 10.5px;
+  color: var(--ui-muted-fg);
+}
+
+.unit-option-check {
+  flex-shrink: 0;
+  color: var(--ui-fg);
+  opacity: 0;
+}
+
+.unit-option.active .unit-option-check {
+  opacity: 1;
 }
 
 /* Floating Toolbar Popovers */
