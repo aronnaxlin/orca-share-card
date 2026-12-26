@@ -32,6 +32,11 @@ Why this is strict:
   ("Couldn't fetch this Git revision") until the tag lands. Submit listings
   and push tags before (or at the same time as) asking anyone to install.
 
+**Docs-only changes do not get a version bump or release.** Editing README,
+AGENTS.md or comments goes straight to `main` — versions are for plugin
+changes users install. (A version burn is just as wasteful on docs as a moved
+tag.)
+
 ## Update flow for users
 
 `orca plugin update <plugin-key>` moves git installs to the newest version

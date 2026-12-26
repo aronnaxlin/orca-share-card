@@ -30,7 +30,7 @@ Pick part of an agent conversation, get a clean PNG card, copy it or save it. Wo
 
 ## Install
 
-In Orca: **Settings → Plugins → Install from GitHub**, enter `aronnaxlin/orca-share-card`, review the permissions, approve.
+In Orca: **Settings → Plugins**, search for **Share Card**, and click Install. That's it — no build step, nothing to configure.
 
 Or from a terminal:
 
